@@ -82,7 +82,12 @@ object VideoExportEngine {
             val bufferInfo = MediaCodec.BufferInfo()
 
             val effectiveProject = if (config.includeGrainOverlay) project
-            else project.copy(colorGrade = project.colorGrade.copy(grain = 0f))
+            else project.copy(
+                colorGrade = project.colorGrade.copy(grain = 0f),
+                nodes = project.nodes.map { n ->
+                    if (n.type == com.example.model.NodeType.FILM_GRAIN) n.copy(bypassed = true) else n
+                }
+            )
 
             for (frameIdx in 0 until totalFrames) {
                 val timeMs = ((frameIdx.toLong() * 1000L) / fps) % project.durationMs.coerceAtLeast(1L)

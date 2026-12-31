@@ -166,7 +166,9 @@ fun ExportSheet(
                                 shape = RoundedCornerShape(12.dp),
                                 color = if (sel) AlabasterInk else DarkroomSurface,
                                 border = BorderStroke(1.dp, if (sel) AlabasterInk else HairlineInk),
-                                modifier = Modifier.testTag("export_res_${res.badge}")
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("export_res_${res.badge}")
                             ) {
                                 Column(
                                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
@@ -194,7 +196,8 @@ fun ExportSheet(
                             FilterChip(
                                 selected = sel,
                                 onClick = { onUpdateConfig { it.copy(fps = fps) } },
-                                label = { Text("${fps} fps") }
+                                label = { Text("${fps} fps") },
+                                modifier = Modifier.minimumInteractiveComponentSize()
                             )
                         }
                     }

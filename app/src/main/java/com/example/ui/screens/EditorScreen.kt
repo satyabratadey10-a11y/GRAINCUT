@@ -4,12 +4,9 @@ import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -38,9 +35,9 @@ import com.example.viewmodel.StudioViewModel
 /**
  * Screen 2: GrainCut Editor Studio
  * Minimal textured monochrome Alight Motion-style layout combining:
- * - Top compact studio toolbar (Back, Title, Undo/Redo, Quick Import, Export MP4)
+ * - Top compact studio toolbar (Back, Title, Undo/Redo, Export MP4)
  * - Upper interactive 60fps Preview Canvas with touch pan/pinch/rotate
- * - Mode switcher strip (Timeline, Speed Graph, Nodes, Color & Gradients, Shapes, Local MCP)
+ * - Evenly aligned 6-tool workspace tab bar (Timeline, Speed, Nodes, Color, Shapes, MCP)
  * - Full lower interactive workspace panel
  */
 @Composable
@@ -112,7 +109,9 @@ fun EditorScreen(
                     Text(
                         "${project.aspectRatio.label} · ${project.fps}fps · ${project.layers.sumOf { it.keyframes.size }}◆",
                         style = MaterialTheme.typography.labelSmall,
-                        color = StoneGray
+                        color = StoneGray,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
@@ -150,16 +149,21 @@ fun EditorScreen(
                     color = AlabasterInk,
                     contentColor = ObsidianCharcoal,
                     modifier = Modifier
-                        .padding(end = 8.dp)
+                        .padding(end = 6.dp)
+                        .minimumInteractiveComponentSize()
                         .testTag("editor_export_button")
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(Icons.Rounded.FileDownload, contentDescription = "Export video", modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Export", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
+                        Text(
+                            "Export",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            maxLines = 1
+                        )
                     }
                 }
             }
@@ -176,16 +180,17 @@ fun EditorScreen(
                     .weight(0.43f)
             )
 
-            // 3. Textured Monochrome Workspace Mode Bar
-            LazyRow(
+            // 3. Balanced Edge-to-Edge Workspace Mode Bar (all 6 tools aligned & visible)
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(ObsidianCharcoal)
-                    .border(width = 0.6.dp, color = HairlineInk.copy(alpha = 0.7f)),
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    .border(width = 0.6.dp, color = HairlineInk.copy(alpha = 0.7f))
+                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                items(EditorWorkspaceTab.entries) { tab ->
+                EditorWorkspaceTab.entries.forEach { tab ->
                     val selected = tab == activeTab
                     val icon = tabIcon(tab)
                     Surface(
@@ -194,37 +199,47 @@ fun EditorScreen(
                             vm.setActiveTab(tab)
                         },
                         shape = RoundedCornerShape(10.dp),
-                        color = if (selected) AlabasterInk else DarkroomSurface,
-                        border = BorderStroke(1.dp, if (selected) AlabasterInk else HairlineInk.copy(alpha = 0.6f)),
+                        color = if (selected) AlabasterInk else Color.Transparent,
                         modifier = Modifier
-                            .minimumInteractiveComponentSize()
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
                             .testTag("tab_${tab.name.lowercase()}")
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 6.dp, horizontal = 2.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
                         ) {
-                            Icon(
-                                icon,
-                                contentDescription = tab.label,
-                                tint = if (selected) ObsidianCharcoal else SilverChalk,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(5.dp))
+                            Box(contentAlignment = Alignment.TopEnd) {
+                                Icon(
+                                    icon,
+                                    contentDescription = tab.label,
+                                    tint = if (selected) ObsidianCharcoal else SilverChalk,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                if (tab == EditorWorkspaceTab.MCP && mcpState.running) {
+                                    Box(
+                                        modifier = Modifier
+                                            .offset(x = 3.dp, y = (-2).dp)
+                                            .size(6.dp)
+                                            .clip(RoundedCornerShape(3.dp))
+                                            .background(if (selected) ObsidianCharcoal else AlabasterInk)
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(2.dp))
                             Text(
                                 tab.label,
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium),
-                                color = if (selected) ObsidianCharcoal else SilverChalk
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                ),
+                                color = if (selected) ObsidianCharcoal else StoneGray,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Clip
                             )
-                            if (tab == EditorWorkspaceTab.MCP && mcpState.running) {
-                                Spacer(Modifier.width(5.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(RoundedCornerShape(3.dp))
-                                        .background(if (selected) ObsidianCharcoal else AlabasterInk)
-                                )
-                            }
                         }
                     }
                 }

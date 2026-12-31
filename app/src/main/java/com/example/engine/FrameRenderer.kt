@@ -49,18 +49,20 @@ object FrameRenderer {
         val contrast = (grade.contrast + extraContrast).coerceIn(0.2f, 2.4f)
         val exposure = (grade.exposure + extraExposure) * 115f
         val fadeShift = grade.fade.coerceIn(0f, 0.5f) * 70f
-        val hiLift = grade.highlights * 22f
-        val shLift = grade.shadows * 22f
-        val translate = (-0.5f * contrast + 0.5f) * 255f + exposure + fadeShift + (hiLift + shLift) * 0.5f
+        // Highlights modulate upper-range slope while shadows lift/crush the black floor
+        val highlightGain = (1f + grade.highlights * 0.28f).coerceIn(0.65f, 1.45f)
+        val shadowLift = grade.shadows * 38f
+        val effectiveSlope = (contrast * highlightGain).coerceIn(0.25f, 2.6f)
+        val translate = (-0.5f * effectiveSlope + 0.5f) * 255f + exposure + fadeShift + shadowLift
 
         val temp = grade.temperature * 24f
         val tint = grade.tint * 18f
 
         val ct = ColorMatrix(
             floatArrayOf(
-                contrast, 0f, 0f, 0f, translate + temp + tint * 0.4f,
-                0f, contrast, 0f, 0f, translate - tint * 0.6f,
-                0f, 0f, contrast, 0f, translate - temp + tint * 0.4f,
+                effectiveSlope, 0f, 0f, 0f, translate + temp + tint * 0.4f,
+                0f, effectiveSlope, 0f, 0f, translate - tint * 0.6f,
+                0f, 0f, effectiveSlope, 0f, translate - temp + tint * 0.4f,
                 0f, 0f, 0f, 1f, 0f
             )
         )
@@ -235,6 +237,8 @@ object FrameRenderer {
         val nodeChromatic = project.nodes.firstOrNull { it.type == NodeType.CHROMATIC && !it.bypassed }
         val nodeGlow = project.nodes.firstOrNull { it.type == NodeType.GLOW && !it.bypassed }
         val nodeTransform = project.nodes.firstOrNull { it.type == NodeType.TRANSFORM && !it.bypassed }
+        val nodeBlur = project.nodes.firstOrNull { it.type == NodeType.BLUR && !it.bypassed }
+        val nodeOutput = project.nodes.firstOrNull { it.type == NodeType.OUTPUT && !it.bypassed }
 
         val nodeContrastBoost = nodeGrade?.let { (it.paramValue - 0.5f) * 0.9f } ?: 0f
         val gradeMatrix = buildColorMatrix(project.colorGrade, extraContrast = nodeContrastBoost)
@@ -245,15 +249,43 @@ object FrameRenderer {
             canvas.scale(s, s, width * 0.5f, height * 0.5f)
         }
 
-        // 2. Render each active layer sorted by zIndex
+        // 2. Render each active layer sorted by zIndex (with real soft-focus pass when Lens Blur node is active)
         val orderedLayers = project.layers.sortedBy { it.zIndex }
-        for (layer in orderedLayers) {
-            if (!KeyframeEngine.isLayerActiveAt(layer, timeMs)) continue
-            if (layer.type == LayerType.AUDIO) continue
-            val eval = KeyframeEngine.evaluateLayerAt(layer, timeMs)
-            drawLayer(canvas, width, height, layer, eval, project.colorGrade, gradeMatrix, nodeGlow?.paramValue ?: 0f, bitmapLookup(layer))
+        val blurAmount = nodeBlur?.paramValue?.coerceIn(0f, 1f) ?: 0f
+        if (blurAmount > 0.03f && width >= 32f && height >= 32f) {
+            val maxDim = 420f
+            val scaleDown = (1f - blurAmount * 0.88f).coerceIn(0.08f, 0.75f)
+            val baseScale = min(1f, maxDim / maxOf(width, height))
+            val bw = (width * baseScale * scaleDown).toInt().coerceAtLeast(16)
+            val bh = (height * baseScale * scaleDown).toInt().coerceAtLeast(16)
+            val offBmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+            val offCanvas = Canvas(offBmp)
+            offCanvas.scale(bw / width, bh / height)
+            for (layer in orderedLayers) {
+                if (!KeyframeEngine.isLayerActiveAt(layer, timeMs)) continue
+                if (layer.type == LayerType.AUDIO) continue
+                val eval = KeyframeEngine.evaluateLayerAt(layer, timeMs)
+                drawLayer(offCanvas, width, height, layer, eval, project.colorGrade, gradeMatrix, nodeGlow?.paramValue ?: 0f, bitmapLookup(layer))
+            }
+            val blurPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            canvas.drawBitmap(offBmp, null, RectF(0f, 0f, width, height), blurPaint)
+            offBmp.recycle()
+        } else {
+            for (layer in orderedLayers) {
+                if (!KeyframeEngine.isLayerActiveAt(layer, timeMs)) continue
+                if (layer.type == LayerType.AUDIO) continue
+                val eval = KeyframeEngine.evaluateLayerAt(layer, timeMs)
+                drawLayer(canvas, width, height, layer, eval, project.colorGrade, gradeMatrix, nodeGlow?.paramValue ?: 0f, bitmapLookup(layer))
+            }
         }
         canvas.restoreToCount(saveCount)
+
+        // Apply Master Out mix level cleanly (1.0 = full output, 0.0 = fade to matte black)
+        if (nodeOutput != null && nodeOutput.paramValue < 0.99f) {
+            val dimAlpha = ((1f - nodeOutput.paramValue.coerceIn(0f, 1f)) * 255f).toInt().coerceIn(0, 255)
+            val dimPaint = Paint().apply { color = Color.argb(dimAlpha, 14, 14, 16) }
+            canvas.drawRect(0f, 0f, width, height, dimPaint)
+        }
 
         // 3. Post-process Node Effects: Chromatic subtle rim split lines
         if (nodeChromatic != null && nodeChromatic.paramValue > 0.05f) {

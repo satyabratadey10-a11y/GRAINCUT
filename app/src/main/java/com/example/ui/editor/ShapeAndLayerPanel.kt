@@ -10,7 +10,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -23,7 +23,7 @@ import com.example.model.*
 import com.example.ui.theme.*
 
 /**
- * Custom Shapes creator, full vector property inspector, Text Plate editor,
+ * Custom Shapes creator, contextual vector property inspector, Text editor,
  * Blend Mode controls, and zero-permission MP4 / MP3 / WAV / JPG / PNG Import launcher.
  */
 @Composable
@@ -39,7 +39,6 @@ fun ShapeAndLayerPanel(
 ) {
     val haptic = LocalHapticFeedback.current
     val layer = project.layers.find { it.id == selectedLayerId }
-    var newTextInput by remember { mutableStateOf("NOIR") }
 
     LazyColumn(
         modifier = modifier
@@ -48,131 +47,268 @@ fun ShapeAndLayerPanel(
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        // Section 1: Media Import & Add Text
         item {
-            // Import Media (mp4 / mp3 / wav / jpg / png) + Add Text Row
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = DarkroomSurface,
+                border = BorderStroke(1.dp, HairlineInk.copy(alpha = 0.7f)),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Button(
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        onImportMediaClick()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = AlabasterInk, contentColor = ObsidianCharcoal),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("import_media_button")
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Import MP4/MP3/PNG", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
-                }
-                OutlinedButton(
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onAddText(newTextInput.ifBlank { "FRAME" })
-                    },
-                    border = BorderStroke(1.dp, HairlineInk),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.testTag("add_text_layer_button")
-                ) {
-                    Icon(Icons.Rounded.Title, contentDescription = null, tint = AlabasterInk, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Text", color = AlabasterInk, style = MaterialTheme.typography.labelSmall)
+                    Text("ADD LAYER", style = MaterialTheme.typography.labelSmall, color = StoneGray)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onImportMediaClick()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AlabasterInk, contentColor = ObsidianCharcoal),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("import_media_button")
+                        ) {
+                            Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Import Media", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold))
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onAddText("TEXT")
+                            },
+                            border = BorderStroke(1.dp, HairlineInk),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("add_text_layer_button")
+                        ) {
+                            Icon(Icons.Rounded.Title, contentDescription = null, tint = AlabasterInk, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Text", color = AlabasterInk, style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                    Text(
+                        "Supports MP4 · MP3 · WAV · JPG · PNG",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = PewterMuted
+                    )
                 }
             }
         }
 
+        // Section 2: Custom Vector Shapes
         item {
-            Text("ADD CUSTOM SHAPE", style = MaterialTheme.typography.labelSmall, color = StoneGray)
-            Spacer(Modifier.height(6.dp))
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(ShapeType.entries) { type ->
-                    Surface(
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onAddShape(type)
-                        },
-                        shape = RoundedCornerShape(10.dp),
-                        color = ElevatedAsh,
-                        border = BorderStroke(1.dp, HairlineInk),
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("add_shape_${type.name.lowercase()}")
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = DarkroomSurface,
+                border = BorderStroke(1.dp, HairlineInk.copy(alpha = 0.7f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("CUSTOM SHAPES", style = MaterialTheme.typography.labelSmall, color = StoneGray)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(ShapeType.entries) { type ->
+                            Surface(
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onAddShape(type)
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                color = ElevatedAsh,
+                                border = BorderStroke(1.dp, HairlineInk),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("add_shape_${type.name.lowercase()}")
+                            ) {
+                                Text(
+                                    "+ ${type.label}",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                                    color = AlabasterInk,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Empty selection guidance
+        if (layer == null) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = ObsidianCharcoal.copy(alpha = 0.7f),
+                    border = BorderStroke(1.dp, HairlineInk.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        "Add a shape, text, or media file above — or select a layer on the Timeline to edit its properties.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = StoneGray,
+                        modifier = Modifier.padding(14.dp)
+                    )
+                }
+            }
+        }
+
+        // Section 3: Text Layer Copy Editor
+        if (layer != null && layer.type == LayerType.TEXT) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = DarkroomSurface,
+                    border = BorderStroke(1.dp, HairlineInk.copy(alpha = 0.7f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text(
-                            "+ ${type.label}",
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                            color = AlabasterInk,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        Text("TEXT CONTENT", style = MaterialTheme.typography.labelSmall, color = StoneGray)
+                        OutlinedTextField(
+                            value = layer.textContent,
+                            onValueChange = { txt ->
+                                onUpdateLayer(layer.id) {
+                                    it.copy(textContent = txt.uppercase(), name = txt.take(16).ifBlank { "Text" })
+                                }
+                            },
+                            label = { Text("Display Text") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("layer_text_input")
                         )
                     }
                 }
             }
         }
 
-        if (layer != null && layer.type == LayerType.TEXT) {
-            item {
-                OutlinedTextField(
-                    value = layer.textContent,
-                    onValueChange = { txt -> onUpdateLayer(layer.id) { it.copy(textContent = txt.uppercase(), name = txt.take(16).ifBlank { "Text" }) } },
-                    label = { Text("Text Plate Copy") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        }
-
+        // Section 4: Contextual Shape Properties (only controls that affect this ShapeType!)
         if (layer != null && layer.type == LayerType.SHAPE) {
             val s = layer.shape
-            item {
-                Text("SHAPE PROPERTIES · ${s.shapeType.label.uppercase()}", style = MaterialTheme.typography.labelSmall, color = StoneGray)
-                Spacer(Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = s.filled,
-                        onClick = { onUpdateShape { it.copy(filled = !it.filled) } },
-                        label = { Text("Fill") }
-                    )
-                    FilterChip(
-                        selected = s.dashEnabled,
-                        onClick = { onUpdateShape { it.copy(dashEnabled = !it.dashEnabled) } },
-                        label = { Text("Dashed Stroke") }
-                    )
-                }
+            val usesCornerRadius = s.shapeType == ShapeType.ROUNDED_RECT || s.shapeType == ShapeType.CROSS
+            val usesSides = s.shapeType == ShapeType.POLYGON || s.shapeType == ShapeType.STAR || s.shapeType == ShapeType.WAVE
+            val usesInnerRadius = s.shapeType == ShapeType.STAR || s.shapeType == ShapeType.RING
+            val sidesLabel = when (s.shapeType) {
+                ShapeType.STAR -> "Star Points"
+                ShapeType.WAVE -> "Wave Cycles"
+                else -> "Sides"
             }
+
             item {
-                PropSlider("Width Ratio", s.widthRatio, 0.1f..1.2f, "${(s.widthRatio * 100).toInt()}%") { v -> onUpdateShape { it.copy(widthRatio = v) } }
-                PropSlider("Height Ratio", s.heightRatio, 0.1f..1.2f, "${(s.heightRatio * 100).toInt()}%") { v -> onUpdateShape { it.copy(heightRatio = v) } }
-                PropSlider("Corner Radius", s.cornerRadius, 0f..1f, "${(s.cornerRadius * 100).toInt()}%") { v -> onUpdateShape { it.copy(cornerRadius = v) } }
-                PropSlider("Stroke Width", s.strokeWidth, 0f..18f, "${"%.1f".format(s.strokeWidth)}dp") { v -> onUpdateShape { it.copy(strokeWidth = v) } }
-                PropSlider("Sides / Points", s.sides.toFloat(), 3f..16f, "${s.sides}") { v -> onUpdateShape { it.copy(sides = v.toInt()) } }
-                PropSlider("Inner Radius", s.innerRadius, 0.15f..0.9f, "${(s.innerRadius * 100).toInt()}%") { v -> onUpdateShape { it.copy(innerRadius = v) } }
-                PropSlider("Glow Shadow", s.shadowBlur, 0f..48f, "${s.shadowBlur.toInt()}") { v -> onUpdateShape { it.copy(shadowBlur = v) } }
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = DarkroomSurface,
+                    border = BorderStroke(1.dp, HairlineInk.copy(alpha = 0.7f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            "SHAPE · ${s.shapeType.label.uppercase()}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StoneGray
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(
+                                selected = s.filled,
+                                onClick = { onUpdateShape { it.copy(filled = !it.filled) } },
+                                label = { Text("Fill") },
+                                modifier = Modifier.minimumInteractiveComponentSize()
+                            )
+                            if (s.strokeWidth > 0.2f) {
+                                FilterChip(
+                                    selected = s.dashEnabled,
+                                    onClick = { onUpdateShape { it.copy(dashEnabled = !it.dashEnabled) } },
+                                    label = { Text("Dashed Stroke") },
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                )
+                            }
+                        }
+                        PropSlider("Width Ratio", s.widthRatio, 0.1f..1.2f, "${(s.widthRatio * 100).toInt()}%") { v ->
+                            onUpdateShape { it.copy(widthRatio = v) }
+                        }
+                        PropSlider("Height Ratio", s.heightRatio, 0.1f..1.2f, "${(s.heightRatio * 100).toInt()}%") { v ->
+                            onUpdateShape { it.copy(heightRatio = v) }
+                        }
+                        if (usesCornerRadius) {
+                            PropSlider(
+                                if (s.shapeType == ShapeType.CROSS) "Arm Thickness" else "Corner Radius",
+                                s.cornerRadius,
+                                0f..1f,
+                                "${(s.cornerRadius * 100).toInt()}%"
+                            ) { v ->
+                                onUpdateShape { it.copy(cornerRadius = v) }
+                            }
+                        }
+                        PropSlider("Stroke Width", s.strokeWidth, 0f..18f, "${"%.1f".format(s.strokeWidth)}dp") { v ->
+                            onUpdateShape { it.copy(strokeWidth = v) }
+                        }
+                        if (usesSides) {
+                            val sideRange = if (s.shapeType == ShapeType.WAVE) 2f..8f else 3f..16f
+                            PropSlider(sidesLabel, s.sides.toFloat(), sideRange, "${s.sides}") { v ->
+                                onUpdateShape { it.copy(sides = v.toInt()) }
+                            }
+                        }
+                        if (usesInnerRadius) {
+                            PropSlider("Inner Radius", s.innerRadius, 0.25f..0.9f, "${(s.innerRadius * 100).toInt()}%") { v ->
+                                onUpdateShape { it.copy(innerRadius = v) }
+                            }
+                        }
+                        PropSlider("Glow Shadow", s.shadowBlur, 0f..48f, "${s.shadowBlur.toInt()}") { v ->
+                            onUpdateShape { it.copy(shadowBlur = v) }
+                        }
+                    }
+                }
             }
         }
 
+        // Section 5: Blend Mode
         if (layer != null) {
             item {
-                Text("BLEND MODE", style = MaterialTheme.typography.labelSmall, color = StoneGray)
-                Spacer(Modifier.height(6.dp))
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(LayerBlendMode.entries) { mode ->
-                        val sel = layer.blendMode == mode
-                        Surface(
-                            onClick = { onUpdateLayer(layer.id) { it.copy(blendMode = mode) } },
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (sel) AlabasterInk else ElevatedAsh,
-                            modifier = Modifier.minimumInteractiveComponentSize()
-                        ) {
-                            Text(
-                                mode.label,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (sel) ObsidianCharcoal else SilverChalk,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                            )
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = DarkroomSurface,
+                    border = BorderStroke(1.dp, HairlineInk.copy(alpha = 0.7f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("BLEND MODE · ${layer.name.uppercase()}", style = MaterialTheme.typography.labelSmall, color = StoneGray)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(LayerBlendMode.entries) { mode ->
+                                val sel = layer.blendMode == mode
+                                Surface(
+                                    onClick = { onUpdateLayer(layer.id) { it.copy(blendMode = mode) } },
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (sel) AlabasterInk else ElevatedAsh,
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
+                                    Text(
+                                        mode.label,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = if (sel) ObsidianCharcoal else SilverChalk,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -190,15 +326,19 @@ private fun PropSlider(
     onChange: (Float) -> Unit
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             Text(label, style = MaterialTheme.typography.bodyMedium, color = SilverChalk)
-            Text(readout, style = MaterialTheme.typography.labelSmall, color = AlabasterInk)
+            Text(readout, style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold), color = AlabasterInk)
         }
         Slider(
             value = value.coerceIn(range.start, range.endInclusive),
             onValueChange = onChange,
             valueRange = range,
-            modifier = Modifier.height(26.dp)
+            modifier = Modifier.fillMaxWidth()
         )
     }
 }

@@ -21,7 +21,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -38,10 +37,11 @@ import com.example.model.*
 import com.example.ui.theme.*
 
 /**
- * Fully interactive Node-Based Effects Workspace:
+ * Node-Based Effects Workspace:
  * - Drag nodes freely on a textured dot-grid canvas
- * - Tap output port -> input port to wire or unwire live Bezier cables
- * - Add/Delete/Bypass real post-process effect nodes that immediately alter PreviewCanvas & MP4 Export!
+ * - Ports are pixel-aligned directly onto Bezier wire endpoints with 48dp hit targets
+ * - Tap output port -> input port to wire or unwire live effect connections
+ * - Every effect node (including Lens Blur & Master Out mix) alters live preview & MP4 export
  */
 @Composable
 fun NodeWorkspacePanel(
@@ -72,35 +72,48 @@ fun NodeWorkspacePanel(
             .fillMaxSize()
             .background(MatteGraphite.copy(alpha = 0.96f))
     ) {
-        // Add Node Strip
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        // Add Node Strip (with Cancel Wiring chip when active)
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(DarkroomSurface)
+                .background(DarkroomSurface),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            items(NodeType.entries.filter { it.hasInput && it.hasOutput }) { type ->
-                Surface(
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onAddNode(type)
-                    },
-                    shape = RoundedCornerShape(8.dp),
-                    color = ElevatedAsh,
-                    border = BorderStroke(1.dp, HairlineInk),
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("add_node_${type.name.lowercase()}")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                items(NodeType.entries.filter { it.hasInput && it.hasOutput }) { type ->
+                    Surface(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onAddNode(type)
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        color = ElevatedAsh,
+                        border = BorderStroke(1.dp, HairlineInk),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("add_node_${type.name.lowercase()}")
                     ) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, tint = SilverChalk, modifier = Modifier.size(13.dp))
-                        Spacer(Modifier.width(3.dp))
-                        Text(type.label, style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp), color = AlabasterInk)
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = null, tint = SilverChalk, modifier = Modifier.size(13.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text(type.label, style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp), color = AlabasterInk)
+                        }
                     }
+                }
+            }
+            if (pendingFromId != null) {
+                TextButton(
+                    onClick = { pendingFromId = null },
+                    modifier = Modifier.padding(end = 4.dp).minimumInteractiveComponentSize()
+                ) {
+                    Text("Cancel", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold), color = AlabasterInk)
                 }
             }
         }
@@ -114,7 +127,7 @@ fun NodeWorkspacePanel(
                 .background(ObsidianCharcoal)
                 .testTag("node_graph_canvas")
         ) {
-            Box(modifier = Modifier.width(780.dp).fillMaxHeight()) {
+            Box(modifier = Modifier.width(820.dp).fillMaxHeight()) {
                 // Dot Grid + Live Bezier Wire Connections
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val step = 24.dp.toPx()
@@ -122,7 +135,7 @@ fun NodeWorkspacePanel(
                     while (gx < size.width) {
                         var gy = step
                         while (gy < size.height) {
-                            drawCircle(HairlineInk.copy(alpha = 0.38f), radius = 1.1.dp.toPx(), center = Offset(gx, gy))
+                            drawCircle(HairlineInk.copy(alpha = 0.36f), radius = 1.1.dp.toPx(), center = Offset(gx, gy))
                             gy += step
                         }
                         gx += step
@@ -151,6 +164,7 @@ fun NodeWorkspacePanel(
                 project.nodes.forEach { node ->
                     val isSel = node.id == selectedNodeId
                     val isPendingSource = node.id == pendingFromId
+                    val isSourceNode = node.type == NodeType.MEDIA_INPUT
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = if (node.bypassed) CarbonShadow else DarkroomSurface,
@@ -191,7 +205,7 @@ fun NodeWorkspacePanel(
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                                .padding(horizontal = 12.dp, vertical = 7.dp),
                             verticalArrangement = Arrangement.SpaceBetween
                         ) {
                             Row(
@@ -204,10 +218,10 @@ fun NodeWorkspacePanel(
                                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp, letterSpacing = 1.sp),
                                     color = PewterMuted
                                 )
-                                if (node.bypassed) {
-                                    Text("BYPASS", style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp), color = DangerCharcoal)
-                                } else {
-                                    Text("${(node.paramValue * 100).toInt()}%", style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp), color = StoneGray)
+                                when {
+                                    node.bypassed -> Text("BYPASS", style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp), color = DangerCharcoal)
+                                    isSourceNode -> Text("INPUT", style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp), color = StoneGray)
+                                    else -> Text("${(node.paramValue * 100).toInt()}%", style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp), color = StoneGray)
                                 }
                             }
                             Text(
@@ -217,34 +231,34 @@ fun NodeWorkspacePanel(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            // Thin visual amount meter
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(3.dp)
-                                    .clip(RoundedCornerShape(2.dp))
-                                    .background(ObsidianCharcoal)
-                            ) {
+                            if (!isSourceNode) {
                                 Box(
                                     modifier = Modifier
-                                        .fillMaxWidth(node.paramValue.coerceIn(0f, 1f))
-                                        .fillMaxHeight()
-                                        .background(if (node.bypassed) PewterMuted else AlabasterInk)
-                                )
+                                        .fillMaxWidth()
+                                        .height(3.dp)
+                                        .clip(RoundedCornerShape(2.dp))
+                                        .background(ObsidianCharcoal)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth(node.paramValue.coerceIn(0f, 1f))
+                                            .fillMaxHeight()
+                                            .background(if (node.bypassed) PewterMuted else AlabasterInk)
+                                    )
+                                }
+                            } else {
+                                Spacer(Modifier.height(3.dp))
                             }
                         }
                     }
 
-                    // Input port (Left)
+                    // Input port (Left) — 48dp hit target centered EXACTLY on (node.x, node.y + 34dp)
                     if (node.type.hasInput) {
                         Box(
                             modifier = Modifier
-                                .offset(x = (node.x - 8f).dp, y = (node.y + 26f).dp)
-                                .minimumInteractiveComponentSize()
-                                .size(16.dp)
+                                .offset(x = (node.x - 24f).dp, y = (node.y + 10f).dp)
+                                .size(48.dp)
                                 .clip(CircleShape)
-                                .background(ElevatedAsh)
-                                .border(1.5.dp, if (pendingFromId != null && pendingFromId != node.id) AlabasterInk else StoneGray, CircleShape)
                                 .clickable {
                                     val src = pendingFromId
                                     if (src != null && src != node.id) {
@@ -252,25 +266,44 @@ fun NodeWorkspacePanel(
                                         onToggleConnect(src, node.id)
                                         pendingFromId = null
                                     }
-                                }
-                        )
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(14.dp)
+                                    .clip(CircleShape)
+                                    .background(ElevatedAsh)
+                                    .border(
+                                        width = 1.6.dp,
+                                        color = if (pendingFromId != null && pendingFromId != node.id) AlabasterInk else StoneGray,
+                                        shape = CircleShape
+                                    )
+                            )
+                        }
                     }
 
-                    // Output port (Right) — tap to start wiring!
+                    // Output port (Right) — 48dp hit target centered EXACTLY on (node.x + 132dp, node.y + 34dp)
                     if (node.type.hasOutput) {
                         Box(
                             modifier = Modifier
-                                .offset(x = (node.x + 124f).dp, y = (node.y + 26f).dp)
-                                .minimumInteractiveComponentSize()
-                                .size(16.dp)
+                                .offset(x = (node.x + 108f).dp, y = (node.y + 10f).dp)
+                                .size(48.dp)
                                 .clip(CircleShape)
-                                .background(if (isPendingSource) AlabasterInk else ElevatedAsh)
-                                .border(1.5.dp, AlabasterInk, CircleShape)
                                 .clickable {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     pendingFromId = if (pendingFromId == node.id) null else node.id
-                                }
-                        )
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(14.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isPendingSource) AlabasterInk else ElevatedAsh)
+                                    .border(1.6.dp, AlabasterInk, CircleShape)
+                            )
+                        }
                     }
                 }
             }
@@ -278,40 +311,59 @@ fun NodeWorkspacePanel(
 
         // Selected Node Inspector Footer
         if (selectedNode != null) {
+            HorizontalDivider(color = HairlineInk.copy(alpha = 0.55f))
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(DarkroomSurface)
-                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
+                if (selectedNode.type == NodeType.MEDIA_INPUT) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(selectedNode.title, style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold), color = AlabasterInk)
                         Text(
-                            if (pendingFromId != null) "Tap target input port to wire/unwire" else "${selectedNode.title} · ${selectedNode.type.defaultParamLabel}",
+                            if (pendingFromId != null) "Tap a target input port to wire or unwire" else "Feeds active timeline layers into the effect graph",
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (pendingFromId != null) AlabasterInk else StoneGray
+                            color = StoneGray
                         )
-                        Text("${(selectedNode.paramValue * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = AlabasterInk)
                     }
-                    Slider(
-                        value = selectedNode.paramValue,
-                        onValueChange = { onUpdateParam(selectedNode.id, it) },
-                        modifier = Modifier.height(24.dp)
-                    )
+                } else {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                if (pendingFromId != null) "Tap a target input port to wire/unwire"
+                                else "${selectedNode.title} · ${selectedNode.type.defaultParamLabel}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (pendingFromId != null) AlabasterInk else StoneGray,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                "${(selectedNode.paramValue * 100).toInt()}%",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = AlabasterInk
+                            )
+                        }
+                        Slider(
+                            value = selectedNode.paramValue,
+                            onValueChange = { onUpdateParam(selectedNode.id, it) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                 }
-                Spacer(Modifier.width(8.dp))
-                IconButton(onClick = { onToggleBypass(selectedNode.id) }) {
-                    Icon(
-                        if (selectedNode.bypassed) Icons.Rounded.PowerOff else Icons.Rounded.PowerSettingsNew,
-                        contentDescription = "Toggle node bypass",
-                        tint = if (selectedNode.bypassed) PewterMuted else AlabasterInk
-                    )
-                }
+                Spacer(Modifier.width(6.dp))
                 if (selectedNode.type != NodeType.MEDIA_INPUT && selectedNode.type != NodeType.OUTPUT) {
+                    IconButton(onClick = { onToggleBypass(selectedNode.id) }) {
+                        Icon(
+                            if (selectedNode.bypassed) Icons.Rounded.PowerOff else Icons.Rounded.PowerSettingsNew,
+                            contentDescription = "Toggle node bypass",
+                            tint = if (selectedNode.bypassed) PewterMuted else AlabasterInk
+                        )
+                    }
                     IconButton(onClick = { onDeleteNode(selectedNode.id) }) {
                         Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete node", tint = StoneGray)
                     }

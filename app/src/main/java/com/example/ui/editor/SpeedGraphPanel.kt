@@ -82,16 +82,27 @@ fun SpeedGraphPanel(
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        if (layer == null || activeKf == null) {
+        if (layer == null) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(horizontal = 24.dp)) {
+                    Text("No Layer Selected", style = MaterialTheme.typography.titleMedium, color = SilverChalk)
+                    Spacer(Modifier.height(6.dp))
+                    Text("Add or select a layer on the Timeline to edit animation curves.", style = MaterialTheme.typography.bodyMedium, color = StoneGray)
+                }
+            }
+            return
+        }
+        if (activeKf == null) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(horizontal = 24.dp)) {
                     Text("No keyframes on ${selectedProperty.label}", style = MaterialTheme.typography.titleMedium, color = SilverChalk)
                     Spacer(Modifier.height(6.dp))
-                    Text("Add at least 1 keyframe to sculpt easing velocity.", style = MaterialTheme.typography.bodyMedium, color = StoneGray)
+                    Text("Add a keyframe at the playhead to sculpt easing velocity.", style = MaterialTheme.typography.bodyMedium, color = StoneGray)
                     Spacer(Modifier.height(12.dp))
                     Button(
                         onClick = onAddQuickKeyframe,
-                        colors = ButtonDefaults.buttonColors(containerColor = AlabasterInk, contentColor = ObsidianCharcoal)
+                        colors = ButtonDefaults.buttonColors(containerColor = AlabasterInk, contentColor = ObsidianCharcoal),
+                        modifier = Modifier.minimumInteractiveComponentSize().testTag("speed_add_keyframe_button")
                     ) {
                         Text("+ Add Keyframe")
                     }
@@ -106,16 +117,18 @@ fun SpeedGraphPanel(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    "${layer.name} · ${selectedProperty.shortLabel}",
+                    "${layer.name} · ${selectedProperty.shortLabel} · ${activeKf.easing.label}",
                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                    color = AlabasterInk
+                    color = AlabasterInk,
+                    maxLines = 1
                 )
                 Text(
                     "cubic-bezier(${"%.2f".format(activeKf.curve.x1)}, ${"%.2f".format(activeKf.curve.y1)}, ${"%.2f".format(activeKf.curve.x2)}, ${"%.2f".format(activeKf.curve.y2)})",
                     style = MaterialTheme.typography.labelSmall,
-                    color = StoneGray
+                    color = StoneGray,
+                    maxLines = 1
                 )
             }
             Row {

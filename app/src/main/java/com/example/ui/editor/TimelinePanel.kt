@@ -10,12 +10,11 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
@@ -34,21 +33,24 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.model.*
 import com.example.ui.theme.*
 import kotlin.math.abs
+import kotlin.math.ceil
 
 /**
- * Alight Motion-inspired multi-track keyframe timeline:
- * - Precision scrubbing ruler with zoom slider (0.6x–3.0x)
- * - Real Add / Remove / Prev / Next KEYFRAME diamond button
- * - Property selector strip (POS X, POS Y, SCL, ROT, OPA, RAD, ANG, EXP) with live value slider
- * - Draggable keyframe diamonds on every track with haptic ticks!
- * - Layer visibility, lock, split, duplicate, delete, and timing trim controls.
+ * Multi-track keyframe timeline with:
+ * - Structured non-overflowing transport & clip action rows
+ * - Real Add / Remove / Prev / Next / Delete keyframe controls
+ * - Locked horizontal ruler-to-track and vertical header-to-track scrolling
+ * - Adaptive Canvas ruler scaling cleanly for unlimited project durations
+ * - Working layer lock, visibility, split, duplicate, and delete actions
  */
 @Composable
 fun TimelinePanel(
@@ -80,12 +82,28 @@ fun TimelinePanel(
 ) {
     val haptic = LocalHapticFeedback.current
     var zoom by remember { mutableFloatStateOf(1.1f) }
-    val scrollState = rememberScrollState()
+    val hScroll = rememberScrollState()
+    val vScroll = rememberScrollState()
     val density = LocalDensity.current
-    val pxPerSecond = with(density) { (110.dp * zoom).toPx() }
-    val totalWidthDp = ((project.durationMs / 1000f) * 110f * zoom).dp.coerceAtLeast(320.dp)
+    val textMeasurer = rememberTextMeasurer()
 
-    val selectedLayer = project.layers.find { it.id == selectedLayerId }
+    val dpPerSecond = 110f * zoom
+    val pxPerSecond = with(density) { dpPerSecond.dp.toPx() }
+    val durationSec = (project.durationMs / 1000f).coerceAtLeast(1f)
+    val totalWidthDp = ((durationSec + 1.5f) * dpPerSecond).dp.coerceAtLeast(320.dp)
+    val headerWidth = 114.dp
+    val rowHeight = 48.dp
+    val rulerHeight = 32.dp
+
+    val orderedLayers = remember(project.layers) {
+        project.layers.sortedByDescending { it.zIndex }
+    }
+    val selectedLayer = remember(project.layers, selectedLayerId) {
+        project.layers.find { it.id == selectedLayerId }
+    }
+    val selectedKeyframe = remember(selectedLayer, selectedKeyframeId) {
+        selectedLayer?.keyframes?.find { it.id == selectedKeyframeId }
+    }
     val localTimeMs = selectedLayer?.let { (playheadMs - it.startMs).coerceIn(0L, it.durationMs) } ?: 0L
     val hasKeyAtPlayhead = selectedLayer?.keyframes?.any {
         it.property == selectedProperty && abs(it.timeMs - localTimeMs) <= 55L
@@ -103,17 +121,22 @@ fun TimelinePanel(
         AnimatableProperty.EXPOSURE -> evalState?.exposureOffset ?: 0f
     }
 
+    val rulerLabelStyle = MaterialTheme.typography.labelSmall.copy(
+        fontSize = 9.sp,
+        color = StoneGray
+    )
+
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(MatteGraphite.copy(alpha = 0.94f))
+            .background(MatteGraphite.copy(alpha = 0.96f))
     ) {
-        // 1. Transport + Keyframe Action Bar
+        // 1. Transport Bar (clean spacing, zero overflow on compact screens)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(DarkroomSurface)
-                .padding(horizontal = 8.dp, vertical = 4.dp),
+                .padding(horizontal = 4.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(
@@ -132,50 +155,52 @@ fun TimelinePanel(
             }
             Text(
                 text = KeyframeEngine.formatTimecode(playheadMs, project.fps),
-                style = MaterialTheme.typography.labelLarge,
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                 color = AlabasterInk,
+                maxLines = 1,
                 modifier = Modifier.testTag("timeline_timecode")
             )
             Text(
                 text = " / ${KeyframeEngine.formatTimecode(project.durationMs, project.fps)}",
                 style = MaterialTheme.typography.labelSmall,
-                color = PewterMuted
+                color = PewterMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
             Spacer(Modifier.weight(1f))
-            IconButton(onClick = onToggleLoop, modifier = Modifier.testTag("timeline_loop_button")) {
+            IconButton(
+                onClick = onToggleLoop,
+                modifier = Modifier.testTag("timeline_loop_button")
+            ) {
                 Icon(
                     Icons.Rounded.Repeat,
                     contentDescription = "Loop playback",
                     tint = if (isLooping) AlabasterInk else PewterMuted,
-                    modifier = Modifier.size(18.dp)
+                    modifier = Modifier.size(19.dp)
                 )
             }
-            IconButton(onClick = {
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                onSplitLayer()
-            }, modifier = Modifier.testTag("timeline_split_button")) {
-                Icon(Icons.Rounded.ContentCut, contentDescription = "Split clip", tint = SilverChalk, modifier = Modifier.size(18.dp))
-            }
-            IconButton(onClick = {
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                onDuplicateLayer()
-            }, modifier = Modifier.testTag("timeline_duplicate_button")) {
-                Icon(Icons.Rounded.ContentCopy, contentDescription = "Duplicate layer", tint = SilverChalk, modifier = Modifier.size(18.dp))
-            }
-            IconButton(onClick = {
-                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                onDeleteLayer()
-            }, modifier = Modifier.testTag("timeline_delete_button")) {
-                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete layer", tint = StoneGray, modifier = Modifier.size(19.dp))
+            IconButton(
+                onClick = onOpenSpeedGraph,
+                modifier = Modifier.testTag("open_speed_graph_button")
+            ) {
+                Icon(
+                    Icons.Rounded.ShowChart,
+                    contentDescription = "Open speed graph",
+                    tint = SilverChalk,
+                    modifier = Modifier.size(20.dp)
+                )
             }
         }
 
-        // 2. Real Keyframe Controls + Property Selector Strip
+        // 2. Selected Layer Actions & Keyframe Controls
         if (selectedLayer != null) {
+            HorizontalDivider(color = HairlineInk.copy(alpha = 0.4f))
+            // Keyframe Navigation + Toggle + Live Value Slider
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                    .background(ObsidianCharcoal.copy(alpha = 0.55f))
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(
@@ -188,7 +213,6 @@ fun TimelinePanel(
                     Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, contentDescription = "Previous keyframe", tint = SilverChalk)
                 }
 
-                // Prominent tactile Add / Remove Keyframe Diamond Button
                 Surface(
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -196,19 +220,25 @@ fun TimelinePanel(
                     },
                     shape = RoundedCornerShape(10.dp),
                     color = if (hasKeyAtPlayhead) AlabasterInk else ElevatedAsh,
-                    border = BorderStroke(1.2.dp, if (hasKeyAtPlayhead) AlabasterInk else SilverChalk.copy(alpha = 0.7f)),
-                    modifier = Modifier.testTag("kf_toggle_button")
+                    border = BorderStroke(1.dp, if (hasKeyAtPlayhead) AlabasterInk else SilverChalk.copy(alpha = 0.65f)),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("kf_toggle_button")
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        DiamondGlyph(filled = hasKeyAtPlayhead, color = if (hasKeyAtPlayhead) ObsidianCharcoal else AlabasterInk)
-                        Spacer(Modifier.width(6.dp))
+                        DiamondGlyph(
+                            filled = hasKeyAtPlayhead,
+                            color = if (hasKeyAtPlayhead) ObsidianCharcoal else AlabasterInk
+                        )
+                        Spacer(Modifier.width(5.dp))
                         Text(
                             text = if (hasKeyAtPlayhead) "KEYED" else "+ KEY",
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                            color = if (hasKeyAtPlayhead) ObsidianCharcoal else AlabasterInk
+                            color = if (hasKeyAtPlayhead) ObsidianCharcoal else AlabasterInk,
+                            maxLines = 1
                         )
                     }
                 }
@@ -225,16 +255,23 @@ fun TimelinePanel(
 
                 Spacer(Modifier.width(4.dp))
 
-                // Quick value readout + slider
-                Column(modifier = Modifier.weight(1f)) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text(selectedProperty.shortLabel, style = MaterialTheme.typography.labelSmall, color = StoneGray)
+                        Text(
+                            selectedProperty.shortLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            color = StoneGray
+                        )
                         Text(
                             formatPropVal(selectedProperty, liveValue),
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold, fontSize = 10.sp),
                             color = AlabasterInk
                         )
                     }
@@ -243,22 +280,20 @@ fun TimelinePanel(
                         onValueChange = { onUpdatePropertyValue(selectedProperty, it) },
                         valueRange = selectedProperty.minValue..selectedProperty.maxValue,
                         modifier = Modifier
-                            .height(22.dp)
+                            .fillMaxWidth()
                             .testTag("kf_value_slider")
                     )
                 }
-
-                IconButton(
-                    onClick = onOpenSpeedGraph,
-                    modifier = Modifier.testTag("open_speed_graph_button")
-                ) {
-                    Icon(Icons.Rounded.ShowChart, contentDescription = "Open speed graph", tint = SilverChalk, modifier = Modifier.size(20.dp))
-                }
             }
 
+            // Property Selector Chips + Selected Clip Quick Actions
             LazyRow(
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MatteGraphite)
             ) {
                 items(AnimatableProperty.entries) { prop ->
                     val kfCount = selectedLayer.keyframes.count { it.property == prop }
@@ -276,7 +311,7 @@ fun TimelinePanel(
                             .testTag("prop_chip_${prop.name.lowercase()}")
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
@@ -296,257 +331,411 @@ fun TimelinePanel(
                     }
                 }
             }
-        }
 
-        HorizontalDivider(color = HairlineInk.copy(alpha = 0.6f))
-
-        // 3. Scrollable Ruler + Multi-Layer Track Lanes + Draggable Keyframe Diamonds
-        Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            // Fixed Layer Header Column
-            Column(
+            // Structured Selected Layer Tool Strip (Lock, Split, Duplicate, Delete, Del Key)
+            Row(
                 modifier = Modifier
-                    .width(106.dp)
-                    .fillMaxHeight()
-                    .background(ObsidianCharcoal)
-                    .border(width = 0.5.dp, color = HairlineInk.copy(alpha = 0.5f))
+                    .fillMaxWidth()
+                    .background(DarkroomSurface.copy(alpha = 0.72f))
+                    .padding(horizontal = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                // Ruler corner zoom toggle
-                Row(
+                Text(
+                    selectedLayer.name,
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                    color = StoneGray,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .height(30.dp)
-                        .background(DarkroomSurface)
-                        .padding(horizontal = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                        .weight(1f)
+                        .padding(start = 6.dp)
+                )
+                if (selectedKeyframe != null) {
+                    IconButton(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onDeleteKeyframe(selectedLayer.id, selectedKeyframe.id)
+                        },
+                        modifier = Modifier.testTag("kf_delete_selected_button")
+                    ) {
+                        Icon(
+                            Icons.Rounded.HighlightOff,
+                            contentDescription = "Delete selected keyframe",
+                            tint = AlabasterInk,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onToggleLock(selectedLayer.id)
+                    },
+                    modifier = Modifier.testTag("timeline_lock_button")
                 ) {
-                    Text("ZOOM", style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp), color = PewterMuted)
-                    Text(
-                        "${"%.1f".format(zoom)}x",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = AlabasterInk,
-                        modifier = Modifier.clickable {
-                            zoom = when {
-                                zoom < 1.2f -> 1.8f
-                                zoom < 2.2f -> 2.8f
-                                else -> 0.8f
-                            }
-                        }
+                    Icon(
+                        if (selectedLayer.locked) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
+                        contentDescription = if (selectedLayer.locked) "Unlock layer" else "Lock layer",
+                        tint = if (selectedLayer.locked) AlabasterInk else StoneGray,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
-                LazyColumn(modifier = Modifier.fillMaxSize()) {
-                    items(project.layers.sortedByDescending { it.zIndex }, key = { it.id }) { layer ->
+                IconButton(
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onSplitLayer()
+                    },
+                    modifier = Modifier.testTag("timeline_split_button")
+                ) {
+                    Icon(Icons.Rounded.ContentCut, contentDescription = "Split clip", tint = SilverChalk, modifier = Modifier.size(18.dp))
+                }
+                IconButton(
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onDuplicateLayer()
+                    },
+                    modifier = Modifier.testTag("timeline_duplicate_button")
+                ) {
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = "Duplicate layer", tint = SilverChalk, modifier = Modifier.size(18.dp))
+                }
+                IconButton(
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onDeleteLayer()
+                    },
+                    modifier = Modifier.testTag("timeline_delete_button")
+                ) {
+                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete layer", tint = StoneGray, modifier = Modifier.size(19.dp))
+                }
+            }
+        }
+
+        HorizontalDivider(color = HairlineInk.copy(alpha = 0.65f))
+
+        // 3. Pinned Ruler Row (locked horizontally to tracks via shared hScroll)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(rulerHeight)
+                .background(DarkroomSurface)
+        ) {
+            // Zoom Toggle Corner (48dp accessible target spanning corner width)
+            Box(
+                modifier = Modifier
+                    .width(headerWidth)
+                    .fillMaxHeight()
+                    .background(DarkroomSurface)
+                    .border(width = 0.5.dp, color = HairlineInk.copy(alpha = 0.5f))
+                    .clickable {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        zoom = when {
+                            zoom < 1.2f -> 1.8f
+                            zoom < 2.2f -> 2.8f
+                            else -> 0.8f
+                        }
+                    }
+                    .testTag("timeline_zoom_button")
+                    .padding(horizontal = 10.dp),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("ZOOM", style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp), color = PewterMuted)
+                    Text("${"%.1f".format(zoom)}x", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold), color = AlabasterInk)
+                }
+            }
+
+            // Adaptive Scrubbing Ruler + Playhead Cap
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .horizontalScroll(hScroll)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(totalWidthDp)
+                        .fillMaxHeight()
+                        .pointerInput(pxPerSecond) {
+                            detectTapGestures { offset ->
+                                val ms = ((offset.x / pxPerSecond) * 1000f).toLong().coerceAtLeast(0L)
+                                onSeek(ms)
+                            }
+                        }
+                        .pointerInput(pxPerSecond) {
+                            detectHorizontalDragGestures { change, _ ->
+                                change.consume()
+                                val ms = ((change.position.x / pxPerSecond) * 1000f).toLong().coerceAtLeast(0L)
+                                onSeek(ms)
+                            }
+                        }
+                ) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val stepSec = when {
+                            durationSec > 1800f -> 60
+                            durationSec > 600f -> 15
+                            durationSec > 180f -> 5
+                            pxPerSecond < 56f -> 2
+                            else -> 1
+                        }
+                        val maxSec = ceil(durationSec + 1f).toInt()
+                        var s = 0
+                        while (s <= maxSec) {
+                            val x = s * pxPerSecond
+                            if (x > size.width) break
+                            drawLine(
+                                StoneGray.copy(alpha = 0.72f),
+                                Offset(x, size.height - 13.dp.toPx()),
+                                Offset(x, size.height),
+                                1.2.dp.toPx()
+                            )
+                            val label = if (s >= 60) "${s / 60}m${if (s % 60 > 0) "${s % 60}s" else ""}" else "${s}s"
+                            val measured = textMeasurer.measure(label, rulerLabelStyle)
+                            drawText(
+                                textLayoutResult = measured,
+                                topLeft = Offset(x + 4.dp.toPx(), 2.dp.toPx())
+                            )
+                            for (sub in 1..3) {
+                                val sx = x + pxPerSecond * stepSec * (sub / 4f)
+                                if (sx <= size.width) {
+                                    drawLine(
+                                        PewterMuted.copy(alpha = 0.4f),
+                                        Offset(sx, size.height - 6.dp.toPx()),
+                                        Offset(sx, size.height),
+                                        0.8.dp.toPx()
+                                    )
+                                }
+                            }
+                            s += stepSec
+                        }
+                    }
+
+                    val needleX = (playheadMs / 1000f) * dpPerSecond
+                    Box(
+                        modifier = Modifier
+                            .offset(x = (needleX - 6f).dp, y = 0.dp)
+                            .size(14.dp, 12.dp)
+                            .clip(RoundedCornerShape(bottomStart = 4.dp, bottomEnd = 4.dp))
+                            .background(AlabasterInk)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .offset(x = needleX.dp)
+                            .width(2.dp)
+                            .fillMaxHeight()
+                            .background(AlabasterInk)
+                    )
+                }
+            }
+        }
+
+        // 4. Unified Vertically Scrolling Layer Headers + Tracks (100% locked vertical & horizontal sync)
+        if (orderedLayers.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .background(ObsidianCharcoal.copy(alpha = 0.65f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(horizontal = 24.dp)) {
+                    Icon(Icons.Rounded.Layers, contentDescription = null, tint = PewterMuted, modifier = Modifier.size(28.dp))
+                    Spacer(Modifier.height(6.dp))
+                    Text("Timeline Empty", style = MaterialTheme.typography.titleSmall, color = SilverChalk)
+                    Spacer(Modifier.height(2.dp))
+                    Text("Open Shapes to add vectors, text, or import media.", style = MaterialTheme.typography.bodySmall, color = StoneGray)
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(vScroll)
+            ) {
+                // Fixed Left Layer Headers
+                Column(
+                    modifier = Modifier
+                        .width(headerWidth)
+                        .background(ObsidianCharcoal)
+                        .border(width = 0.5.dp, color = HairlineInk.copy(alpha = 0.5f))
+                ) {
+                    orderedLayers.forEach { layer ->
                         val isSel = layer.id == selectedLayerId
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(46.dp)
+                                .height(rowHeight)
                                 .background(if (isSel) ElevatedAsh else Color.Transparent)
                                 .clickable {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     onSelectLayer(layer.id)
                                 }
-                                .padding(horizontal = 6.dp),
+                                .padding(start = 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    layer.name,
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Normal,
-                                        fontSize = 11.sp
-                                    ),
-                                    color = if (isSel) AlabasterInk else SilverChalk,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (layer.locked) {
+                                        Icon(
+                                            Icons.Rounded.Lock,
+                                            contentDescription = "Locked",
+                                            tint = StoneGray,
+                                            modifier = Modifier.size(10.dp)
+                                        )
+                                        Spacer(Modifier.width(3.dp))
+                                    }
+                                    Text(
+                                        layer.name,
+                                        style = MaterialTheme.typography.bodyMedium.copy(
+                                            fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Normal,
+                                            fontSize = 11.sp
+                                        ),
+                                        color = if (isSel) AlabasterInk else SilverChalk,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                                 Text(
                                     "${layer.type.label} · ${layer.keyframes.size}◆",
                                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
-                                    color = PewterMuted
+                                    color = PewterMuted,
+                                    maxLines = 1
                                 )
                             }
-                            Box(
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .size(22.dp)
-                                    .clickable { onToggleVisibility(layer.id) },
-                                contentAlignment = Alignment.Center
+                            IconButton(
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onToggleVisibility(layer.id)
+                                },
+                                modifier = Modifier.testTag("layer_vis_${layer.id}")
                             ) {
                                 Icon(
                                     if (layer.visible) Icons.Rounded.Visibility else Icons.Rounded.VisibilityOff,
                                     contentDescription = "Toggle layer visibility",
                                     tint = if (layer.visible) StoneGray else PewterMuted.copy(alpha = 0.45f),
-                                    modifier = Modifier.size(15.dp)
+                                    modifier = Modifier.size(16.dp)
                                 )
                             }
                         }
                         HorizontalDivider(color = HairlineInk.copy(alpha = 0.3f))
                     }
                 }
-            }
 
-            // Horizontally Scrollable Timeline Grid
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .horizontalScroll(scrollState)
-            ) {
-                Column(modifier = Modifier.width(totalWidthDp).fillMaxHeight()) {
-                    // Scrubbing Ruler
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(30.dp)
-                            .background(DarkroomSurface)
-                            .pointerInput(pxPerSecond) {
-                                detectTapGestures { offset ->
-                                    val ms = ((offset.x / pxPerSecond) * 1000f).toLong().coerceAtLeast(0L)
-                                    onSeek(ms)
-                                }
-                            }
-                            .pointerInput(pxPerSecond) {
-                                detectHorizontalDragGestures { change, _ ->
-                                    change.consume()
-                                    val ms = ((change.position.x / pxPerSecond) * 1000f).toLong().coerceAtLeast(0L)
-                                    onSeek(ms)
-                                }
-                            }
-                    ) {
-                        Canvas(modifier = Modifier.fillMaxSize()) {
-                            val totalSec = (project.durationMs / 1000f).toInt() + 1
-                            for (s in 0..totalSec) {
-                                val x = s * pxPerSecond
-                                drawLine(StoneGray.copy(alpha = 0.7f), Offset(x, size.height - 14.dp.toPx()), Offset(x, size.height), 1.2.dp.toPx())
-                                for (sub in 1..3) {
-                                    val sx = x + pxPerSecond * (sub / 4f)
-                                    drawLine(PewterMuted.copy(alpha = 0.45f), Offset(sx, size.height - 6.dp.toPx()), Offset(sx, size.height), 0.8.dp.toPx())
-                                }
-                            }
-                        }
-                        Row(modifier = Modifier.fillMaxSize(), verticalAlignment = Alignment.Top) {
-                            val totalSec = (project.durationMs / 1000f).toInt()
-                            for (s in 0..totalSec) {
-                                Text(
-                                    text = "${s}s",
-                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
-                                    color = StoneGray,
-                                    modifier = Modifier
-                                        .width((110f * zoom).dp)
-                                        .padding(start = 4.dp, top = 2.dp)
-                                )
-                            }
-                        }
-                    }
+                // Horizontally Scrolling Track Bars & Keyframe Diamonds
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(hScroll)
+                ) {
+                    Box(modifier = Modifier.width(totalWidthDp)) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            orderedLayers.forEach { layer ->
+                                val isSel = layer.id == selectedLayerId
+                                val startX = (layer.startMs / 1000f) * dpPerSecond
+                                val barW = ((layer.durationMs / 1000f) * dpPerSecond).coerceAtLeast(32f)
 
-                    // Layer Bars & Draggable Keyframe Diamonds
-                    LazyColumn(modifier = Modifier.fillMaxSize()) {
-                        items(project.layers.sortedByDescending { it.zIndex }, key = { it.id }) { layer ->
-                            val isSel = layer.id == selectedLayerId
-                            val startX = (layer.startMs / 1000f) * 110f * zoom
-                            val barW = ((layer.durationMs / 1000f) * 110f * zoom).coerceAtLeast(28f)
-
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(46.dp)
-                                    .background(if (isSel) ElevatedAsh.copy(alpha = 0.35f) else Color.Transparent)
-                                    .clickable { onSelectLayer(layer.id) }
-                            ) {
-                                // Clip bar
                                 Box(
                                     modifier = Modifier
-                                        .offset(x = startX.dp, y = 7.dp)
-                                        .width(barW.dp)
-                                        .height(32.dp)
-                                        .clip(RoundedCornerShape(7.dp))
-                                        .background(if (isSel) BrushedSlate else DarkroomSurface)
-                                        .border(
-                                            width = if (isSel) 1.2.dp else 0.8.dp,
-                                            color = if (isSel) AlabasterInk.copy(alpha = 0.85f) else HairlineInk,
-                                            shape = RoundedCornerShape(7.dp)
-                                        )
+                                        .fillMaxWidth()
+                                        .height(rowHeight)
+                                        .background(if (isSel) ElevatedAsh.copy(alpha = 0.32f) else Color.Transparent)
+                                        .clickable { onSelectLayer(layer.id) }
                                 ) {
-                                    Text(
-                                        text = layer.name,
-                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                        color = if (isSel) AlabasterInk else StoneGray,
-                                        maxLines = 1,
-                                        modifier = Modifier
-                                            .align(Alignment.CenterStart)
-                                            .padding(horizontal = 8.dp)
-                                    )
-                                }
-
-                                // Real Draggable Keyframe Diamonds!
-                                layer.keyframes.forEach { kf ->
-                                    val isActiveProp = kf.property == selectedProperty && isSel
-                                    val isSelectedKf = kf.id == selectedKeyframeId
-                                    val kfX = ((layer.startMs + kf.timeMs) / 1000f) * 110f * zoom
-                                    val yOffset = if (isActiveProp) 10.dp else 14.dp
+                                    // Clip bar vertically centered in 48dp row
                                     Box(
                                         modifier = Modifier
-                                            .offset(x = (kfX - 13f).dp, y = yOffset)
-                                            .minimumInteractiveComponentSize()
-                                            .size(26.dp)
-                                            .pointerInput(kf.id, pxPerSecond) {
-                                                detectTapGestures(
-                                                    onTap = {
-                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                        onSelectLayer(layer.id)
-                                                        onSelectProperty(kf.property)
-                                                        onSelectKeyframe(kf.id)
-                                                        onSeek(layer.startMs + kf.timeMs)
-                                                    },
-                                                    onLongPress = {
-                                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                        onDeleteKeyframe(layer.id, kf.id)
-                                                    }
-                                                )
-                                            }
-                                            .pointerInput(kf.id, pxPerSecond) {
-                                                detectDragGestures { change, dragAmount ->
-                                                    change.consume()
-                                                    val dMs = ((dragAmount.x / pxPerSecond) * 1000f).toLong()
-                                                    onMoveKeyframe(layer.id, kf.id, kf.timeMs + dMs)
-                                                }
-                                            },
-                                        contentAlignment = Alignment.Center
+                                            .offset(x = startX.dp, y = 8.dp)
+                                            .width(barW.dp)
+                                            .height(32.dp)
+                                            .clip(RoundedCornerShape(7.dp))
+                                            .background(if (isSel) BrushedSlate else DarkroomSurface)
+                                            .border(
+                                                width = if (isSel) 1.2.dp else 0.8.dp,
+                                                color = if (isSel) AlabasterInk.copy(alpha = 0.85f) else HairlineInk,
+                                                shape = RoundedCornerShape(7.dp)
+                                            )
                                     ) {
-                                        DiamondGlyph(
-                                            filled = isSelectedKf || isActiveProp,
-                                            color = when {
-                                                isSelectedKf -> AlabasterInk
-                                                isActiveProp -> KeyframeIvory
-                                                else -> StoneGray.copy(alpha = 0.72f)
-                                            },
-                                            sizeDp = if (isSelectedKf) 12f else if (isActiveProp) 10f else 7f
+                                        Text(
+                                            text = layer.name,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                            color = if (isSel) AlabasterInk else StoneGray,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier
+                                                .align(Alignment.CenterStart)
+                                                .padding(horizontal = 8.dp)
                                         )
                                     }
+
+                                    // Keyframe diamonds centered vertically inside 48dp row at exact timestamp
+                                    layer.keyframes.forEach { kf ->
+                                        val isActiveProp = kf.property == selectedProperty && isSel
+                                        val isSelectedKf = kf.id == selectedKeyframeId
+                                        val kfX = ((layer.startMs + kf.timeMs) / 1000f) * dpPerSecond
+                                        Box(
+                                            modifier = Modifier
+                                                .offset(x = (kfX - 24f).dp, y = 0.dp)
+                                                .size(48.dp)
+                                                .pointerInput(kf.id, pxPerSecond) {
+                                                    detectTapGestures(
+                                                        onTap = {
+                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                            onSelectLayer(layer.id)
+                                                            onSelectProperty(kf.property)
+                                                            onSelectKeyframe(kf.id)
+                                                            onSeek(layer.startMs + kf.timeMs)
+                                                        },
+                                                        onLongPress = {
+                                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                            onDeleteKeyframe(layer.id, kf.id)
+                                                        }
+                                                    )
+                                                }
+                                                .pointerInput(kf.id, pxPerSecond) {
+                                                    detectDragGestures { change, dragAmount ->
+                                                        change.consume()
+                                                        val dMs = ((dragAmount.x / pxPerSecond) * 1000f).toLong()
+                                                        onMoveKeyframe(layer.id, kf.id, kf.timeMs + dMs)
+                                                    }
+                                                },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            DiamondGlyph(
+                                                filled = isSelectedKf || isActiveProp,
+                                                color = when {
+                                                    isSelectedKf -> AlabasterInk
+                                                    isActiveProp -> KeyframeIvory
+                                                    else -> StoneGray.copy(alpha = 0.72f)
+                                                },
+                                                sizeDp = if (isSelectedKf) 12f else if (isActiveProp) 10f else 7f
+                                            )
+                                        }
+                                    }
                                 }
+                                HorizontalDivider(color = HairlineInk.copy(alpha = 0.28f))
                             }
-                            HorizontalDivider(color = HairlineInk.copy(alpha = 0.25f))
+                        }
+
+                        // Continuous Vertical Playhead Line matching pinned ruler
+                        val needleX = (playheadMs / 1000f) * dpPerSecond
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .offset(x = needleX.dp)
+                                    .width(2.dp)
+                                    .fillMaxHeight()
+                                    .background(AlabasterInk)
+                            )
                         }
                     }
                 }
-
-                // Vertical Playhead Needle spanning full timeline height
-                val needleX = (playheadMs / 1000f) * 110f * zoom
-                Box(
-                    modifier = Modifier
-                        .offset(x = needleX.dp)
-                        .width(2.dp)
-                        .fillMaxHeight()
-                        .background(AlabasterInk)
-                )
-                Box(
-                    modifier = Modifier
-                        .offset(x = (needleX - 6f).dp, y = 0.dp)
-                        .size(14.dp, 12.dp)
-                        .clip(RoundedCornerShape(bottomStart = 4.dp, bottomEnd = 4.dp))
-                        .background(AlabasterInk)
-                )
             }
         }
     }
