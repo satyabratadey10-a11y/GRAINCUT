@@ -1,0 +1,28 @@
+<resources>
+    <string name="app_name">GrainCut</string>
+    <string name="studio_tagline">TEXTURED MOTION STUDIO</string>
+    <string name="action_new_project">New Project</string>
+    <string name="action_import_media">Import Media</string>
+    <string name="action_export">Export</string>
+    <string name="action_back">Back</string>
+    <string name="action_play">Play</string>
+    <string name="action_pause">Pause</string>
+    <string name="action_undo">Undo</string>
+    <string name="action_redo">Redo</string>
+    <string name="action_add_keyframe">Add Keyframe</string>
+    <string name="action_remove_keyframe">Remove Keyframe</string>
+    <string name="action_prev_keyframe">Previous Keyframe</string>
+    <string name="action_next_keyframe">Next Keyframe</string>
+    <string name="action_mcp_server">MCP Server</string>
+    <string name="action_close">Close</string>
+    <string name="tab_timeline">Timeline</string>
+    <string name="tab_graph">Speed</string>
+    <string name="tab_nodes">Nodes</string>
+    <string name="tab_grade">Color</string>
+    <string name="tab_shapes">Shapes</string>
+    <string name="tab_mcp">MCP</string>
+    <string name="export_no_watermark">Zero watermark · Direct hardware H.264 render</string>
+    <string name="mcp_subtitle">Local JSON-RPC 2.0 server for your own external AI agent</string>
+    <string name="empty_projects_title">No compositions yet</string>
+    <string name="empty_projects_hint">Create a textured 60fps composition or start from a monochrome preset.</string>
+</resources>

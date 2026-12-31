@@ -1,0 +1,336 @@
+package com.example.ui.screens
+
+import android.graphics.Bitmap
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Redo
+import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.engine.MediaImportHelper
+import com.example.model.*
+import com.example.ui.editor.*
+import com.example.ui.theme.*
+import com.example.viewmodel.StudioViewModel
+
+/**
+ * Screen 2: GrainCut Editor Studio
+ * Minimal textured monochrome Alight Motion-style layout combining:
+ * - Top compact studio toolbar (Back, Title, Undo/Redo, Quick Import, Export MP4)
+ * - Upper interactive 60fps Preview Canvas with touch pan/pinch/rotate
+ * - Mode switcher strip (Timeline, Speed Graph, Nodes, Color & Gradients, Shapes, Local MCP)
+ * - Full lower interactive workspace panel
+ */
+@Composable
+fun EditorScreen(
+    vm: StudioViewModel,
+    project: VideoProject,
+    selectedLayerId: String?,
+    selectedProperty: AnimatableProperty,
+    selectedKeyframeId: String?,
+    selectedNodeId: String?,
+    playheadMs: Long,
+    isPlaying: Boolean,
+    isLooping: Boolean,
+    activeTab: EditorWorkspaceTab,
+    copiedCurve: BezierCurve?,
+    canUndo: Boolean,
+    canRedo: Boolean,
+    bitmapCache: Map<String, Bitmap>,
+    exportConfig: ExportConfig,
+    exportState: ExportState,
+    mcpState: McpServerState,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val haptic = LocalHapticFeedback.current
+    var showExportSheet by remember { mutableStateOf(false) }
+
+    BackHandler(onBack = onBack)
+
+    // Zero-permission Android document picker for mp4, mp3, wav, jpg, png, etc.
+    val importLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) vm.importMediaUri(uri)
+    }
+
+    TexturedMonochromeBackdrop(modifier = modifier, grainAlpha = 0.28f) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+        ) {
+            // 1. Compact Studio Top Bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(ObsidianCharcoal.copy(alpha = 0.88f))
+                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onBack()
+                    },
+                    modifier = Modifier.testTag("editor_back_button")
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back to menu", tint = AlabasterInk)
+                }
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        project.title,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = AlabasterInk,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        "${project.aspectRatio.label} · ${project.fps}fps · ${project.layers.sumOf { it.keyframes.size }}◆",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = StoneGray
+                    )
+                }
+
+                IconButton(
+                    onClick = { vm.undo() },
+                    enabled = canUndo,
+                    modifier = Modifier.testTag("editor_undo_button")
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Rounded.Undo,
+                        contentDescription = "Undo",
+                        tint = if (canUndo) SilverChalk else PewterMuted.copy(alpha = 0.45f),
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                IconButton(
+                    onClick = { vm.redo() },
+                    enabled = canRedo,
+                    modifier = Modifier.testTag("editor_redo_button")
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Rounded.Redo,
+                        contentDescription = "Redo",
+                        tint = if (canRedo) SilverChalk else PewterMuted.copy(alpha = 0.45f),
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                Surface(
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        showExportSheet = true
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    color = AlabasterInk,
+                    contentColor = ObsidianCharcoal,
+                    modifier = Modifier
+                        .padding(end = 8.dp)
+                        .testTag("editor_export_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Rounded.FileDownload, contentDescription = "Export video", modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Export", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
+                    }
+                }
+            }
+
+            // 2. Interactive 60fps Composition Preview Canvas
+            PreviewCanvas(
+                project = project,
+                playheadMs = playheadMs,
+                selectedLayerId = selectedLayerId,
+                bitmapCache = bitmapCache,
+                onTouchTransform = vm::applyTouchTransform,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(0.43f)
+            )
+
+            // 3. Textured Monochrome Workspace Mode Bar
+            LazyRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(ObsidianCharcoal)
+                    .border(width = 0.6.dp, color = HairlineInk.copy(alpha = 0.7f)),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                items(EditorWorkspaceTab.entries) { tab ->
+                    val selected = tab == activeTab
+                    val icon = tabIcon(tab)
+                    Surface(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            vm.setActiveTab(tab)
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (selected) AlabasterInk else DarkroomSurface,
+                        border = BorderStroke(1.dp, if (selected) AlabasterInk else HairlineInk.copy(alpha = 0.6f)),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("tab_${tab.name.lowercase()}")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                icon,
+                                contentDescription = tab.label,
+                                tint = if (selected) ObsidianCharcoal else SilverChalk,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                tab.label,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium),
+                                color = if (selected) ObsidianCharcoal else SilverChalk
+                            )
+                            if (tab == EditorWorkspaceTab.MCP && mcpState.running) {
+                                Spacer(Modifier.width(5.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(RoundedCornerShape(3.dp))
+                                        .background(if (selected) ObsidianCharcoal else AlabasterInk)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. Lower Interactive Studio Workspace Panel
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(0.57f)
+            ) {
+                when (activeTab) {
+                    EditorWorkspaceTab.TIMELINE -> TimelinePanel(
+                        project = project,
+                        playheadMs = playheadMs,
+                        isPlaying = isPlaying,
+                        isLooping = isLooping,
+                        selectedLayerId = selectedLayerId,
+                        selectedProperty = selectedProperty,
+                        selectedKeyframeId = selectedKeyframeId,
+                        onSeek = vm::seekTo,
+                        onTogglePlay = vm::togglePlayPause,
+                        onToggleLoop = vm::toggleLoop,
+                        onSelectLayer = vm::selectLayer,
+                        onSelectProperty = vm::selectProperty,
+                        onSelectKeyframe = vm::selectKeyframe,
+                        onAddOrToggleKeyframe = vm::addOrToggleKeyframeAtPlayhead,
+                        onMoveKeyframe = vm::moveKeyframe,
+                        onDeleteKeyframe = vm::deleteKeyframe,
+                        onJumpKeyframe = vm::jumpToAdjacentKeyframe,
+                        onUpdatePropertyValue = vm::updateKeyframeValueAtPlayhead,
+                        onSplitLayer = vm::splitSelectedLayerAtPlayhead,
+                        onDuplicateLayer = vm::duplicateSelectedLayer,
+                        onDeleteLayer = vm::deleteSelectedLayer,
+                        onToggleVisibility = vm::toggleLayerVisibility,
+                        onToggleLock = vm::toggleLayerLock,
+                        onOpenSpeedGraph = { vm.setActiveTab(EditorWorkspaceTab.GRAPH) }
+                    )
+                    EditorWorkspaceTab.GRAPH -> SpeedGraphPanel(
+                        project = project,
+                        selectedLayerId = selectedLayerId,
+                        selectedProperty = selectedProperty,
+                        selectedKeyframeId = selectedKeyframeId,
+                        copiedCurve = copiedCurve,
+                        onSelectKeyframe = vm::selectKeyframe,
+                        onUpdateEasing = vm::updateKeyframeEasing,
+                        onCopyCurve = vm::copyCurve,
+                        onAddQuickKeyframe = vm::addOrToggleKeyframeAtPlayhead
+                    )
+                    EditorWorkspaceTab.NODES -> NodeWorkspacePanel(
+                        project = project,
+                        selectedNodeId = selectedNodeId,
+                        onSelectNode = vm::selectNode,
+                        onAddNode = vm::addNode,
+                        onMoveNode = vm::moveNode,
+                        onUpdateParam = vm::updateNodeParam,
+                        onToggleBypass = vm::toggleNodeBypass,
+                        onDeleteNode = vm::deleteNode,
+                        onToggleConnect = vm::toggleNodeConnection
+                    )
+                    EditorWorkspaceTab.GRADE -> ColorAndGradientPanel(
+                        project = project,
+                        selectedLayerId = selectedLayerId,
+                        onUpdateGrade = vm::updateColorGrade,
+                        onUpdateGradient = vm::updateSelectedLayerGradient
+                    )
+                    EditorWorkspaceTab.SHAPES -> ShapeAndLayerPanel(
+                        project = project,
+                        selectedLayerId = selectedLayerId,
+                        onAddShape = vm::addShapeLayer,
+                        onAddText = vm::addTextLayer,
+                        onImportMediaClick = { importLauncher.launch(MediaImportHelper.supportedMimeTypes) },
+                        onUpdateShape = vm::updateSelectedLayerShape,
+                        onUpdateLayer = { id, block -> vm.updateLayer(id, recordHistory = false, block) }
+                    )
+                    EditorWorkspaceTab.MCP -> McpControlPanel(
+                        mcpState = mcpState,
+                        onToggleServer = vm::toggleMcpServer,
+                        onUpdateConfig = vm::updateMcpConfig,
+                        onRotateToken = vm::regenerateMcpToken,
+                        onClearLogs = vm::clearMcpLogs,
+                        onRunLocalTest = vm::runLocalMcpTest
+                    )
+                }
+            }
+        }
+    }
+
+    if (showExportSheet) {
+        ExportSheet(
+            project = project,
+            config = exportConfig,
+            exportState = exportState,
+            onUpdateConfig = vm::updateExportConfig,
+            onStartExport = vm::startExport,
+            onReset = vm::resetExportState,
+            onDismiss = { showExportSheet = false }
+        )
+    }
+}
+
+private fun tabIcon(tab: EditorWorkspaceTab): ImageVector = when (tab) {
+    EditorWorkspaceTab.TIMELINE -> Icons.Rounded.ViewTimeline
+    EditorWorkspaceTab.GRAPH -> Icons.Rounded.ShowChart
+    EditorWorkspaceTab.NODES -> Icons.Rounded.AccountTree
+    EditorWorkspaceTab.GRADE -> Icons.Rounded.Tune
+    EditorWorkspaceTab.SHAPES -> Icons.Rounded.Interests
+    EditorWorkspaceTab.MCP -> Icons.Rounded.Hub
+}
