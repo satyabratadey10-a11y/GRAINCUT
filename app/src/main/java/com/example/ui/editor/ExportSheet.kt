@@ -122,6 +122,13 @@ fun ExportSheet(
                         ) {
                             Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = AlabasterInk, modifier = Modifier.size(36.dp))
                             Text("Render Complete", style = MaterialTheme.typography.titleMedium, color = AlabasterInk)
+                            if (exportState.width > 0 && exportState.height > 0 && exportState.fps > 0) {
+                                Text(
+                                    "${exportState.width}×${exportState.height} · ${exportState.fps} fps CFR",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = AlabasterInk
+                                )
+                            }
                             Text(exportState.displayName, style = MaterialTheme.typography.labelSmall, color = SilverChalk)
                             Text(
                                 "${"%.2f".format(exportState.sizeBytes / (1024f * 1024f))} MB · Saved to Gallery (Movies/GrainCut)",

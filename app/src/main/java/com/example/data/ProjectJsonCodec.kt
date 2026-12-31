@@ -23,6 +23,7 @@ object ProjectJsonCodec {
         put("backgroundGradient", encodeGradient(p.backgroundGradient))
         put("colorGrade", encodeColorGrade(p.colorGrade))
         put("layers", JSONArray().apply { p.layers.forEach { put(encodeLayer(it)) } })
+        put("effects", JSONArray().apply { p.effects.forEach { put(encodeEffect(it)) } })
         put("nodes", JSONArray().apply { p.nodes.forEach { put(encodeNode(it)) } })
         put("nodeConnections", JSONArray().apply { p.nodeConnections.forEach { put(encodeConnection(it)) } })
     }
@@ -38,10 +39,13 @@ object ProjectJsonCodec {
             updatedAtMs = o.optLong("updatedAtMs", System.currentTimeMillis()),
             thumbnailResName = o.optString("thumbnailResName", "img_clip_kinetic"),
             backgroundGradient = o.optJSONObject("backgroundGradient")?.let(::decodeGradient)
-                ?: GradientConfig(mode = GradientMode.RADIAL),
+                ?: GradientConfig(mode = GradientMode.SOLID, stops = listOf(GradientStop(0f, 0xFF000000), GradientStop(1f, 0xFF000000))),
             colorGrade = o.optJSONObject("colorGrade")?.let(::decodeColorGrade) ?: ColorGrade(),
             layers = o.optJSONArray("layers")?.let { arr ->
                 (0 until arr.length()).map { decodeLayer(arr.getJSONObject(it)) }
+            } ?: emptyList(),
+            effects = o.optJSONArray("effects")?.let { arr ->
+                (0 until arr.length()).mapNotNull { decodeEffect(arr.getJSONObject(it)) }
             } ?: emptyList(),
             nodes = o.optJSONArray("nodes")?.let { arr ->
                 (0 until arr.length()).map { decodeNode(arr.getJSONObject(it)) }
@@ -75,6 +79,7 @@ object ProjectJsonCodec {
         put("shape", encodeShape(l.shape))
         put("gradient", encodeGradient(l.gradient))
         put("keyframes", JSONArray().apply { l.keyframes.forEach { put(encodeKeyframe(it)) } })
+        put("effects", JSONArray().apply { l.effects.forEach { put(encodeEffect(it)) } })
     }
 
     private fun decodeLayer(o: JSONObject): EditorLayer = EditorLayer(
@@ -101,6 +106,9 @@ object ProjectJsonCodec {
         gradient = o.optJSONObject("gradient")?.let(::decodeGradient) ?: GradientConfig(),
         keyframes = o.optJSONArray("keyframes")?.let { arr ->
             (0 until arr.length()).map { decodeKeyframe(arr.getJSONObject(it)) }
+        } ?: emptyList(),
+        effects = o.optJSONArray("effects")?.let { arr ->
+            (0 until arr.length()).mapNotNull { decodeEffect(arr.getJSONObject(it)) }
         } ?: emptyList()
     )
 
@@ -250,6 +258,27 @@ object ProjectJsonCodec {
         fromNodeId = o.getString("fromNodeId"),
         toNodeId = o.getString("toNodeId")
     )
+
+    private fun encodeEffect(e: AppliedEffect): JSONObject = JSONObject().apply {
+        put("id", e.id)
+        put("type", e.type.name)
+        put("enabled", e.enabled)
+        put("intensity", e.intensity.toDouble())
+        put("paramA", e.paramA.toDouble())
+        put("paramB", e.paramB.toDouble())
+    }
+
+    private fun decodeEffect(o: JSONObject): AppliedEffect? {
+        val type = runCatching { EffectType.valueOf(o.optString("type")) }.getOrNull() ?: return null
+        return AppliedEffect(
+            id = o.optString("id").ifBlank { java.util.UUID.randomUUID().toString() },
+            type = type,
+            enabled = o.optBoolean("enabled", true),
+            intensity = o.optDouble("intensity", type.defaultIntensity.toDouble()).toFloat(),
+            paramA = o.optDouble("paramA", type.defaultParamA.toDouble()).toFloat(),
+            paramB = o.optDouble("paramB", type.defaultParamB.toDouble()).toFloat()
+        )
+    }
 
     private inline fun <reified T : Enum<T>> enumOr(name: String, fallback: T): T =
         runCatching { enumValueOf<T>(name) }.getOrDefault(fallback)

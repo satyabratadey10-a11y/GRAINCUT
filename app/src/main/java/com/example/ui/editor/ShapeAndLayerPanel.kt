@@ -32,7 +32,9 @@ fun ShapeAndLayerPanel(
     selectedLayerId: String?,
     onAddShape: (ShapeType) -> Unit,
     onAddText: (String) -> Unit,
-    onImportMediaClick: () -> Unit,
+    onImportImageClick: () -> Unit,
+    onImportVideoClick: () -> Unit,
+    onImportAudioClick: () -> Unit,
     onUpdateShape: ((ShapeProperties) -> ShapeProperties) -> Unit,
     onUpdateLayer: (String, (EditorLayer) -> EditorLayer) -> Unit,
     modifier: Modifier = Modifier
@@ -47,7 +49,7 @@ fun ShapeAndLayerPanel(
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Section 1: Media Import & Add Text
+        // Section 1: Separate Media Layer Pickers (Zero-Permission Photo Picker + SAF Audio)
         item {
             Surface(
                 shape = RoundedCornerShape(12.dp),
@@ -59,7 +61,7 @@ fun ShapeAndLayerPanel(
                     modifier = Modifier.padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("ADD LAYER", style = MaterialTheme.typography.labelSmall, color = StoneGray)
+                    Text("IMPORT SEPARATE LAYER", style = MaterialTheme.typography.labelSmall, color = StoneGray)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -67,18 +69,58 @@ fun ShapeAndLayerPanel(
                         Button(
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                onImportMediaClick()
+                                onImportImageClick()
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = AlabasterInk, contentColor = ObsidianCharcoal),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("import_image_button")
+                        ) {
+                            Icon(Icons.Rounded.Image, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("Image", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold), maxLines = 1)
+                        }
+                        Button(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onImportVideoClick()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = ElevatedAsh, contentColor = AlabasterInk),
+                            border = BorderStroke(1.dp, SilverChalk.copy(alpha = 0.5f)),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("import_video_button")
+                        ) {
+                            Icon(Icons.Rounded.Videocam, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("Video", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold), maxLines = 1)
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onImportAudioClick()
+                            },
+                            border = BorderStroke(1.dp, HairlineInk),
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 48.dp)
-                                .testTag("import_media_button")
+                                .testTag("import_audio_button")
                         ) {
-                            Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Import Media", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold))
+                            Icon(Icons.Rounded.AudioFile, contentDescription = null, tint = SilverChalk, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("Audio / File", color = AlabasterInk, style = MaterialTheme.typography.labelSmall, maxLines = 1)
                         }
                         OutlinedButton(
                             onClick = {
@@ -88,16 +130,17 @@ fun ShapeAndLayerPanel(
                             border = BorderStroke(1.dp, HairlineInk),
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier
+                                .weight(1f)
                                 .heightIn(min = 48.dp)
                                 .testTag("add_text_layer_button")
                         ) {
                             Icon(Icons.Rounded.Title, contentDescription = null, tint = AlabasterInk, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Text", color = AlabasterInk, style = MaterialTheme.typography.labelMedium)
+                            Spacer(Modifier.width(5.dp))
+                            Text("Text Layer", color = AlabasterInk, style = MaterialTheme.typography.labelSmall, maxLines = 1)
                         }
                     }
                     Text(
-                        "Supports MP4 · MP3 · WAV · JPG · PNG",
+                        "Uses Android Photo Picker for JPG · PNG · MP4 and document picker for MP3 · WAV",
                         style = MaterialTheme.typography.labelSmall,
                         color = PewterMuted
                     )

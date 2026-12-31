@@ -100,15 +100,15 @@ data class GradientConfig(
 @Immutable
 data class ColorGrade(
     val exposure: Float = 0f,      // -1..1
-    val contrast: Float = 1.08f,   // 0.2..2.0
-    val highlights: Float = 0.05f, // -1..1
-    val shadows: Float = -0.04f,   // -1..1
-    val saturation: Float = 0.18f, // 0..2 (0 = pure mono)
+    val contrast: Float = 1.0f,    // 0.2..2.0
+    val highlights: Float = 0f,    // -1..1
+    val shadows: Float = 0f,       // -1..1
+    val saturation: Float = 1.0f,  // 0..2 (0 = pure mono)
     val temperature: Float = 0f,   // -1 cool .. +1 warm
     val tint: Float = 0f,          // -1 green .. +1 magenta
-    val grain: Float = 0.34f,      // 0..1
-    val vignette: Float = 0.38f,   // 0..1
-    val fade: Float = 0.05f,       // 0..0.5
+    val grain: Float = 0f,         // 0..1
+    val vignette: Float = 0f,      // 0..1
+    val fade: Float = 0f,          // 0..0.5
     val monochrome: Boolean = false
 )
 
@@ -159,6 +159,7 @@ data class EditorLayer(
     val shape: ShapeProperties = ShapeProperties(),
     val gradient: GradientConfig = GradientConfig(),
     val keyframes: List<Keyframe> = emptyList(),
+    val effects: List<AppliedEffect> = emptyList(),
     val accentTone: Long = 0xFFECEBE6
 )
 
@@ -235,14 +236,15 @@ data class VideoProject(
     val updatedAtMs: Long = System.currentTimeMillis(),
     val thumbnailResName: String = "img_clip_kinetic",
     val backgroundGradient: GradientConfig = GradientConfig(
-        mode = GradientMode.RADIAL,
+        mode = GradientMode.SOLID,
         stops = listOf(
-            GradientStop(0f, 0xFF28282C),
-            GradientStop(1f, 0xFF101012)
+            GradientStop(0f, 0xFF000000),
+            GradientStop(1f, 0xFF000000)
         )
     ),
     val colorGrade: ColorGrade = ColorGrade(),
     val layers: List<EditorLayer> = emptyList(),
+    val effects: List<AppliedEffect> = emptyList(),
     val nodes: List<EffectNode> = emptyList(),
     val nodeConnections: List<NodeConnection> = emptyList()
 )
@@ -295,17 +297,25 @@ data class McpAgentCursorState(
 )
 
 enum class EditorWorkspaceTab(val label: String) {
-    TIMELINE("Timeline"),
+    TIMELINE("Time"),
+    FX("FX"),
     GRAPH("Speed"),
     NODES("Nodes"),
     GRADE("Color"),
-    SHAPES("Shapes"),
+    SHAPES("Add"),
     MCP("MCP")
 }
 
 sealed interface ExportState {
     data object Idle : ExportState
     data class Rendering(val progress: Float, val frame: Int, val totalFrames: Int, val status: String) : ExportState
-    data class Completed(val uriString: String, val displayName: String, val sizeBytes: Long) : ExportState
+    data class Completed(
+        val uriString: String,
+        val displayName: String,
+        val sizeBytes: Long,
+        val width: Int = 0,
+        val height: Int = 0,
+        val fps: Int = 0
+    ) : ExportState
     data class Failed(val message: String) : ExportState
 }

@@ -183,30 +183,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun createNewProject(title: String, aspect: AspectRatioPreset, fps: Int) {
         val id = UUID.randomUUID().toString()
-        val inNode = EffectNode("n_in_${id.take(4)}", NodeType.MEDIA_INPUT, "Source Feed", 36f, 92f, 1f)
-        val grNode = EffectNode("n_gr_${id.take(4)}", NodeType.COLOR_GRADE, "Film Grade", 215f, 92f, 0.56f)
-        val gnNode = EffectNode("n_gn_${id.take(4)}", NodeType.FILM_GRAIN, "35mm Grain", 390f, 92f, 0.35f)
-        val outNode = EffectNode("n_out_${id.take(4)}", NodeType.OUTPUT, "Master Out", 565f, 92f, 1f)
+        val inNode = EffectNode("n_in_${id.take(4)}", NodeType.MEDIA_INPUT, "Source Feed", 80f, 92f, 1f)
+        val outNode = EffectNode("n_out_${id.take(4)}", NodeType.OUTPUT, "Master Out", 360f, 92f, 1f)
 
         // Open-ended initial span; grows dynamically to fit any imported media, layer, or keyframe duration.
         val initialSpanMs = 6000L
-        val starterShape = EditorLayer(
-            name = "Hero Prism",
-            type = LayerType.SHAPE,
-            startMs = 0L,
-            durationMs = initialSpanMs,
-            zIndex = 0,
-            shape = ShapeProperties(shapeType = ShapeType.DIAMOND, widthRatio = 0.36f, heightRatio = 0.36f),
-            gradient = GradientConfig(
-                mode = GradientMode.LINEAR,
-                angleDeg = 42f,
-                stops = listOf(GradientStop(0f, 0xFFECEBE6), GradientStop(1f, 0xFF2B2B30))
-            ),
-            keyframes = listOf(
-                Keyframe(property = AnimatableProperty.ROTATION, timeMs = 0L, value = 0f, easing = EasingType.BEZIER, curve = BezierCurve(0.22f, 1f, 0.36f, 1f)),
-                Keyframe(property = AnimatableProperty.ROTATION, timeMs = initialSpanMs, value = 180f, easing = EasingType.BEZIER, curve = BezierCurve(0.22f, 1f, 0.36f, 1f))
-            )
-        )
 
         val project = VideoProject(
             id = id,
@@ -215,12 +196,18 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             fps = fps.coerceIn(24, 60),
             durationMs = initialSpanMs,
             thumbnailResName = if (projects.value.size % 2 == 0) "img_clip_kinetic" else "img_clip_noir",
-            layers = listOf(starterShape),
-            nodes = listOf(inNode, grNode, gnNode, outNode),
+            backgroundGradient = GradientConfig(
+                mode = GradientMode.SOLID,
+                stops = listOf(
+                    GradientStop(0f, 0xFF000000),
+                    GradientStop(1f, 0xFF000000)
+                )
+            ),
+            colorGrade = ColorGrade(),
+            layers = emptyList(),
+            nodes = listOf(inNode, outNode),
             nodeConnections = listOf(
-                NodeConnection(fromNodeId = inNode.id, toNodeId = grNode.id),
-                NodeConnection(fromNodeId = grNode.id, toNodeId = gnNode.id),
-                NodeConnection(fromNodeId = gnNode.id, toNodeId = outNode.id)
+                NodeConnection(fromNodeId = inNode.id, toNodeId = outNode.id)
             )
         )
         viewModelScope.launch { repo.save(project) }
@@ -743,13 +730,84 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun updateSelectedLayerGradient(transform: (GradientConfig) -> GradientConfig) {
-        val id = _selectedLayerId.value ?: return
-        updateLayer(id, recordHistory = false) { it.copy(gradient = transform(it.gradient)) }
+        val id = _selectedLayerId.value
+        if (id == null) {
+            mutateProject(recordHistory = false) { p -> p.copy(backgroundGradient = transform(p.backgroundGradient)) }
+        } else {
+            updateLayer(id, recordHistory = false) { it.copy(gradient = transform(it.gradient)) }
+        }
     }
 
     fun updateSelectedLayerShape(transform: (ShapeProperties) -> ShapeProperties) {
         val id = _selectedLayerId.value ?: return
         updateLayer(id, recordHistory = false) { it.copy(shape = transform(it.shape)) }
+    }
+
+    // ---- 25 AE & Sapphire Effects Stack (Master & Per-Layer) ----
+
+    private fun addEffectInternal(
+        targetLayerId: String?,
+        type: EffectType,
+        intensity: Float = type.defaultIntensity,
+        paramA: Float = type.defaultParamA,
+        paramB: Float = type.defaultParamB
+    ): AppliedEffect? {
+        if (_activeProject.value == null) return null
+        val effect = AppliedEffect(
+            type = type,
+            enabled = true,
+            intensity = intensity.coerceIn(0f, 1f),
+            paramA = paramA.coerceIn(0f, 1f),
+            paramB = paramB.coerceIn(0f, 1f)
+        )
+        if (targetLayerId.isNullOrBlank()) {
+            mutateProject { p -> p.copy(effects = p.effects + effect) }
+        } else {
+            val exists = _activeProject.value?.layers?.any { it.id == targetLayerId } == true
+            if (!exists) return null
+            updateLayer(targetLayerId) { l -> l.copy(effects = l.effects + effect) }
+        }
+        return effect
+    }
+
+    fun addEffect(targetLayerId: String?, type: EffectType) {
+        val added = addEffectInternal(targetLayerId, type) ?: return
+        val scopeLabel = if (targetLayerId.isNullOrBlank()) "Master" else "layer"
+        showToast("Added ${added.type.label} to $scopeLabel")
+    }
+
+    fun updateEffect(
+        targetLayerId: String?,
+        effectId: String,
+        transform: (AppliedEffect) -> AppliedEffect
+    ) {
+        if (targetLayerId.isNullOrBlank()) {
+            mutateProject(recordHistory = false) { p ->
+                p.copy(effects = p.effects.map { if (it.id == effectId) transform(it) else it })
+            }
+        } else {
+            updateLayer(targetLayerId, recordHistory = false) { l ->
+                l.copy(effects = l.effects.map { if (it.id == effectId) transform(it) else it })
+            }
+        }
+    }
+
+    fun removeEffect(targetLayerId: String?, effectId: String) {
+        if (targetLayerId.isNullOrBlank()) {
+            mutateProject { p -> p.copy(effects = p.effects.filterNot { it.id == effectId }) }
+        } else {
+            updateLayer(targetLayerId) { l -> l.copy(effects = l.effects.filterNot { it.id == effectId }) }
+        }
+        showToast("Removed effect")
+    }
+
+    fun clearEffects(targetLayerId: String?) {
+        if (targetLayerId.isNullOrBlank()) {
+            mutateProject { p -> p.copy(effects = emptyList()) }
+        } else {
+            updateLayer(targetLayerId) { l -> l.copy(effects = emptyList()) }
+        }
+        showToast("Cleared effects")
     }
 
     // ---- Node Workspace ----
@@ -878,10 +936,56 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     suspend fun runLocalMcpTest(jsonRpcRequest: String): String =
         mcpServer.executeLocalTestJsonRpc(jsonRpcRequest)
 
+    private fun encodeEffectsArray(effects: List<AppliedEffect>): JSONArray = JSONArray().apply {
+        effects.forEach { fx ->
+            put(JSONObject().apply {
+                put("id", fx.id)
+                put("type", fx.type.name)
+                put("label", fx.type.label)
+                put("category", fx.type.category.name)
+                put("enabled", fx.enabled)
+                put("intensity", fx.intensity.toDouble())
+                put("paramA", fx.paramA.toDouble())
+                put("paramB", fx.paramB.toDouble())
+            })
+        }
+    }
+
     private fun readMcpResource(uri: String): JSONObject {
+        if (uri == "graincut://effects/catalog") {
+            return JSONObject().put("effects", JSONArray().apply {
+                EffectType.entries.forEach { t ->
+                    put(JSONObject().apply {
+                        put("type", t.name)
+                        put("label", t.label)
+                        put("category", t.category.name)
+                        put("intensityLabel", t.intensityLabel)
+                        put("paramALabel", t.paramALabel)
+                        put("paramBLabel", t.paramBLabel)
+                        put("defaults", JSONObject().apply {
+                            put("intensity", t.defaultIntensity.toDouble())
+                            put("paramA", t.defaultParamA.toDouble())
+                            put("paramB", t.defaultParamB.toDouble())
+                        })
+                    })
+                }
+            })
+        }
         val project = _activeProject.value ?: return JSONObject().put("error", "No project open")
         return when (uri) {
             "graincut://project/state" -> ProjectJsonCodec.toJson(project)
+            "graincut://effects/applied" -> JSONObject().apply {
+                put("masterEffects", encodeEffectsArray(project.effects))
+                put("layerEffects", JSONArray().apply {
+                    project.layers.forEach { l ->
+                        put(JSONObject().apply {
+                            put("layerId", l.id)
+                            put("layerName", l.name)
+                            put("effects", encodeEffectsArray(l.effects))
+                        })
+                    }
+                })
+            }
             "graincut://timeline/keyframes" -> JSONObject().apply {
                 put("playheadMs", _playheadMs.value)
                 put("layers", JSONArray().apply {
@@ -940,6 +1044,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 createNewProject(title, aspect, fps)
                 return JSONObject().put("ok", true).put("title", title).put("fps", fps).put("projectId", _activeProject.value?.id)
             }
+            "list_available_effects" -> {
+                pulseMcpCursor(0.24f, 0.88f, "MCP · effects_catalog", "${EffectType.entries.size} effects")
+                return readMcpResource("graincut://effects/catalog")
+            }
         }
 
         val project = _activeProject.value
@@ -949,16 +1057,51 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
 
         return when (toolName) {
+            "rename_project" -> {
+                val newTitle = args.optString("title").trim()
+                if (newTitle.isBlank()) {
+                    JSONObject().put("isError", true).put("message", "title is required")
+                } else {
+                    pulseMcpCursor(0.28f, 0.08f, "MCP · rename_project", newTitle)
+                    renameActiveProject(newTitle)
+                    JSONObject().put("ok", true).put("title", newTitle)
+                }
+            }
+            "set_project_settings" -> {
+                val nextAspect = if (args.has("aspectRatio")) {
+                    runCatching { AspectRatioPreset.valueOf(args.optString("aspectRatio").uppercase()) }.getOrNull()
+                } else null
+                val nextFps = if (args.has("fps")) args.optInt("fps", project.fps).coerceIn(24, 60) else null
+                val nextDur = if (args.has("durationMs")) args.optLong("durationMs", project.durationMs).coerceAtLeast(100L) else null
+                pulseMcpCursor(0.32f, 0.08f, "MCP · project_settings", "${nextAspect?.label ?: project.aspectRatio.label} · ${nextFps ?: project.fps}fps")
+                mutateProject { p ->
+                    p.copy(
+                        aspectRatio = nextAspect ?: p.aspectRatio,
+                        fps = nextFps ?: p.fps,
+                        durationMs = nextDur ?: p.durationMs
+                    )
+                }
+                val updated = _activeProject.value ?: project
+                JSONObject().put("ok", true)
+                    .put("aspectRatio", updated.aspectRatio.name)
+                    .put("fps", updated.fps)
+                    .put("durationMs", updated.durationMs)
+            }
             "get_timeline_state" -> {
-                pulseMcpCursor(0.52f, 0.62f, "MCP · get_timeline_state", "${project.layers.size} layers · ${project.layers.sumOf { it.keyframes.size }}◆")
+                val effectCount = project.effects.size + project.layers.sumOf { it.effects.size }
+                pulseMcpCursor(0.52f, 0.62f, "MCP · get_timeline_state", "${project.layers.size} layers · $effectCount FX · ${project.layers.sumOf { it.keyframes.size }}◆")
                 JSONObject().apply {
                     put("projectId", project.id)
                     put("title", project.title)
+                    put("aspectRatio", project.aspectRatio.name)
                     put("durationMs", project.durationMs)
                     put("fps", project.fps)
                     put("playheadMs", _playheadMs.value)
+                    put("selectedLayerId", _selectedLayerId.value ?: JSONObject.NULL)
                     put("layerCount", project.layers.size)
                     put("totalKeyframes", project.layers.sumOf { it.keyframes.size })
+                    put("masterEffectCount", project.effects.size)
+                    put("effectCount", effectCount)
                     put("nodeCount", project.nodes.size)
                 }
             }
@@ -967,9 +1110,38 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 JSONObject().apply {
                     put("layers", JSONArray().apply {
                         project.layers.forEach { l ->
-                            put(JSONObject().put("id", l.id).put("name", l.name).put("type", l.type.name).put("keyframeCount", l.keyframes.size).put("visible", l.visible))
+                            put(JSONObject().apply {
+                                put("id", l.id)
+                                put("name", l.name)
+                                put("type", l.type.name)
+                                put("startMs", l.startMs)
+                                put("durationMs", l.durationMs)
+                                put("zIndex", l.zIndex)
+                                put("visible", l.visible)
+                                put("locked", l.locked)
+                                put("blendMode", l.blendMode.name)
+                                put("textContent", l.textContent)
+                                put("positionX", l.positionX.toDouble())
+                                put("positionY", l.positionY.toDouble())
+                                put("scale", l.scale.toDouble())
+                                put("rotationDeg", l.rotationDeg.toDouble())
+                                put("opacity", l.opacity.toDouble())
+                                put("keyframeCount", l.keyframes.size)
+                                put("effects", encodeEffectsArray(l.effects))
+                            })
                         }
                     })
+                }
+            }
+            "select_layer" -> {
+                val targetId = args.optString("layerId")
+                val found = project.layers.find { it.id == targetId }
+                if (found == null) {
+                    JSONObject().put("isError", true).put("message", "Layer not found: $targetId")
+                } else {
+                    pulseMcpCursor(0.22f, 0.72f, "MCP · select_layer", found.name)
+                    selectLayer(targetId)
+                    JSONObject().put("ok", true).put("layerId", targetId).put("name", found.name)
                 }
             }
             "add_shape_layer" -> {
@@ -977,7 +1149,36 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 val name = args.optString("name", "").ifBlank { null }
                 pulseMcpCursor(0.50f, 0.28f, "MCP · + ${shapeType.label}", name ?: "New shape layer")
                 addShapeLayer(shapeType, name)
-                JSONObject().put("ok", true).put("addedShape", shapeType.name).put("layerId", _selectedLayerId.value)
+                val newId = _selectedLayerId.value
+                if (newId != null && (args.has("cornerRadius") || args.has("sides"))) {
+                    updateLayer(newId, recordHistory = false) { l ->
+                        l.copy(
+                            shape = l.shape.copy(
+                                cornerRadius = if (args.has("cornerRadius")) args.optDouble("cornerRadius").toFloat().coerceIn(0f, 0.5f) else l.shape.cornerRadius,
+                                sides = if (args.has("sides")) args.optInt("sides", l.shape.sides).coerceIn(3, 12) else l.shape.sides
+                            )
+                        )
+                    }
+                }
+                JSONObject().put("ok", true).put("addedShape", shapeType.name).put("layerId", newId)
+            }
+            "add_text_layer" -> {
+                val text = args.optString("text", "MOTION").ifBlank { "MOTION" }
+                val customName = args.optString("name", "").ifBlank { null }
+                pulseMcpCursor(0.50f, 0.28f, "MCP · + Text", text.take(18))
+                addTextLayer(text)
+                val newId = _selectedLayerId.value
+                if (newId != null && customName != null) {
+                    updateLayer(newId, recordHistory = false) { it.copy(name = customName) }
+                }
+                JSONObject().put("ok", true).put("layerId", newId).put("text", text)
+            }
+            "update_text_content" -> {
+                val targetId = args.optString("layerId").ifBlank { _selectedLayerId.value ?: "" }
+                val text = args.optString("text")
+                pulseMcpCursor(0.50f, 0.30f, "MCP · edit_text", text.take(18))
+                updateLayer(targetId) { l -> l.copy(textContent = text, name = text.take(16).ifBlank { l.name }) }
+                JSONObject().put("ok", true).put("layerId", targetId).put("text", text)
             }
             "update_layer_transform" -> {
                 val targetId = args.optString("layerId").ifBlank { _selectedLayerId.value ?: "" }
@@ -997,6 +1198,182 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 JSONObject().put("ok", true).put("layerId", targetId)
             }
+            "update_layer_timing" -> {
+                val targetId = args.optString("layerId").ifBlank { _selectedLayerId.value ?: "" }
+                val exists = project.layers.any { it.id == targetId }
+                if (!exists) {
+                    JSONObject().put("isError", true).put("message", "Layer not found: $targetId")
+                } else {
+                    pulseMcpCursor(0.54f, 0.72f, "MCP · layer_timing", "Trim / stack update")
+                    mutateProject { p ->
+                        val updatedLayers = p.layers.map { l ->
+                            if (l.id != targetId) l else {
+                                val nextBlend = if (args.has("blendMode")) {
+                                    runCatching { LayerBlendMode.valueOf(args.optString("blendMode").uppercase()) }.getOrDefault(l.blendMode)
+                                } else l.blendMode
+                                l.copy(
+                                    startMs = if (args.has("startMs")) args.optLong("startMs", l.startMs).coerceAtLeast(0L) else l.startMs,
+                                    durationMs = if (args.has("durationMs")) args.optLong("durationMs", l.durationMs).coerceAtLeast(100L) else l.durationMs,
+                                    blendMode = nextBlend,
+                                    visible = if (args.has("visible")) args.optBoolean("visible", l.visible) else l.visible,
+                                    locked = if (args.has("locked")) args.optBoolean("locked", l.locked) else l.locked,
+                                    zIndex = if (args.has("zIndex")) args.optInt("zIndex", l.zIndex) else l.zIndex
+                                )
+                            }
+                        }
+                        val maxEnd = updatedLayers.maxOfOrNull { it.startMs + it.durationMs } ?: p.durationMs
+                        p.copy(durationMs = maxOf(p.durationMs, maxEnd), layers = updatedLayers)
+                    }
+                    JSONObject().put("ok", true).put("layerId", targetId)
+                }
+            }
+            "update_layer_shape" -> {
+                val targetId = args.optString("layerId").ifBlank { _selectedLayerId.value ?: "" }
+                val exists = project.layers.any { it.id == targetId }
+                if (!exists) {
+                    JSONObject().put("isError", true).put("message", "Layer not found: $targetId")
+                } else {
+                    pulseMcpCursor(0.50f, 0.30f, "MCP · layer_shape", "Geometry updated")
+                    updateLayer(targetId) { l ->
+                        val s = l.shape
+                        l.copy(
+                            shape = s.copy(
+                                widthRatio = if (args.has("widthRatio")) args.optDouble("widthRatio").toFloat().coerceIn(0.05f, 1.8f) else s.widthRatio,
+                                heightRatio = if (args.has("heightRatio")) args.optDouble("heightRatio").toFloat().coerceIn(0.05f, 1.8f) else s.heightRatio,
+                                cornerRadius = if (args.has("cornerRadius")) args.optDouble("cornerRadius").toFloat().coerceIn(0f, 0.5f) else s.cornerRadius,
+                                strokeWidth = if (args.has("strokeWidth")) args.optDouble("strokeWidth").toFloat().coerceIn(0f, 36f) else s.strokeWidth,
+                                sides = if (args.has("sides")) args.optInt("sides", s.sides).coerceIn(3, 12) else s.sides,
+                                innerRadius = if (args.has("innerRadius")) args.optDouble("innerRadius").toFloat().coerceIn(0.15f, 0.85f) else s.innerRadius,
+                                filled = if (args.has("filled")) args.optBoolean("filled", s.filled) else s.filled,
+                                dashEnabled = if (args.has("dashEnabled")) args.optBoolean("dashEnabled", s.dashEnabled) else s.dashEnabled,
+                                shadowBlur = if (args.has("shadowBlur")) args.optDouble("shadowBlur").toFloat().coerceIn(0f, 40f) else s.shadowBlur
+                            )
+                        )
+                    }
+                    JSONObject().put("ok", true).put("layerId", targetId)
+                }
+            }
+            "split_layer" -> {
+                val targetId = args.optString("layerId").ifBlank { _selectedLayerId.value ?: "" }
+                if (targetId.isBlank() || project.layers.none { it.id == targetId }) {
+                    JSONObject().put("isError", true).put("message", "Layer not found: $targetId")
+                } else {
+                    _selectedLayerId.value = targetId
+                    pulseMcpCursor(0.56f, 0.72f, "MCP · split_layer", KeyframeEngine.formatTimecode(_playheadMs.value, project.fps))
+                    splitSelectedLayerAtPlayhead()
+                    JSONObject().put("ok", true).put("selectedLayerId", _selectedLayerId.value)
+                }
+            }
+            "duplicate_layer" -> {
+                val targetId = args.optString("layerId").ifBlank { _selectedLayerId.value ?: "" }
+                if (targetId.isBlank() || project.layers.none { it.id == targetId }) {
+                    JSONObject().put("isError", true).put("message", "Layer not found: $targetId")
+                } else {
+                    _selectedLayerId.value = targetId
+                    pulseMcpCursor(0.66f, 0.62f, "MCP · duplicate_layer", "Cloned layer")
+                    duplicateSelectedLayer()
+                    JSONObject().put("ok", true).put("newLayerId", _selectedLayerId.value)
+                }
+            }
+            "delete_layer" -> {
+                val targetId = args.optString("layerId").ifBlank { _selectedLayerId.value ?: "" }
+                if (targetId.isBlank() || project.layers.none { it.id == targetId }) {
+                    JSONObject().put("isError", true).put("message", "Layer not found: $targetId")
+                } else {
+                    _selectedLayerId.value = targetId
+                    pulseMcpCursor(0.84f, 0.62f, "MCP · delete_layer", targetId.take(8))
+                    deleteSelectedLayer()
+                    JSONObject().put("ok", true).put("deletedLayerId", targetId)
+                }
+            }
+            // ---- 25 AE & Sapphire Effects Tools ----
+            "list_applied_effects" -> {
+                val targetRaw = args.optString("target", "").trim()
+                pulseMcpCursor(0.26f, 0.88f, "MCP · applied_effects", targetRaw.ifBlank { "all" })
+                if (targetRaw.isBlank()) {
+                    readMcpResource("graincut://effects/applied")
+                } else if (targetRaw.equals("master", ignoreCase = true)) {
+                    JSONObject().put("target", "master").put("effects", encodeEffectsArray(project.effects))
+                } else {
+                    val layer = project.layers.find { it.id == targetRaw }
+                    if (layer == null) {
+                        JSONObject().put("isError", true).put("message", "Layer not found: $targetRaw")
+                    } else {
+                        JSONObject().put("target", layer.id).put("layerName", layer.name).put("effects", encodeEffectsArray(layer.effects))
+                    }
+                }
+            }
+            "add_effect" -> {
+                val typeStr = args.optString("effectType").uppercase().trim()
+                val type = runCatching { EffectType.valueOf(typeStr) }.getOrNull()
+                if (type == null) {
+                    JSONObject().put("isError", true).put("message", "Unknown effectType '$typeStr'. Call list_available_effects for all 25 IDs.")
+                } else {
+                    val targetRaw = args.optString("target", "master").trim()
+                    val targetLayerId = if (targetRaw.isBlank() || targetRaw.equals("master", ignoreCase = true)) null else targetRaw
+                    val intensity = if (args.has("intensity")) args.optDouble("intensity").toFloat() else type.defaultIntensity
+                    val paramA = if (args.has("paramA")) args.optDouble("paramA").toFloat() else type.defaultParamA
+                    val paramB = if (args.has("paramB")) args.optDouble("paramB").toFloat() else type.defaultParamB
+                    val added = addEffectInternal(targetLayerId, type, intensity, paramA, paramB)
+                    if (added == null) {
+                        JSONObject().put("isError", true).put("message", "Target layer not found: $targetRaw")
+                    } else {
+                        pulseMcpCursor(0.50f, 0.30f, "MCP · + ${type.label}", if (targetLayerId == null) "Master FX" else "Layer FX")
+                        JSONObject().put("ok", true)
+                            .put("effectId", added.id)
+                            .put("effectType", added.type.name)
+                            .put("label", added.type.label)
+                            .put("target", targetLayerId ?: "master")
+                            .put("intensity", added.intensity.toDouble())
+                            .put("paramA", added.paramA.toDouble())
+                            .put("paramB", added.paramB.toDouble())
+                    }
+                }
+            }
+            "update_effect" -> {
+                val effectId = args.optString("effectId").trim()
+                if (effectId.isBlank()) {
+                    JSONObject().put("isError", true).put("message", "effectId is required")
+                } else {
+                    val targetRaw = args.optString("target", "master").trim()
+                    val targetLayerId = if (targetRaw.isBlank() || targetRaw.equals("master", ignoreCase = true)) null else targetRaw
+                    val found = if (targetLayerId == null) {
+                        project.effects.any { it.id == effectId }
+                    } else {
+                        project.layers.find { it.id == targetLayerId }?.effects?.any { it.id == effectId } == true
+                    }
+                    if (!found) {
+                        JSONObject().put("isError", true).put("message", "Effect $effectId not found on ${targetLayerId ?: "master"}")
+                    } else {
+                        pulseMcpCursor(0.42f, 0.80f, "MCP · update_effect", effectId.take(8))
+                        updateEffect(targetLayerId, effectId) { fx ->
+                            fx.copy(
+                                intensity = if (args.has("intensity")) args.optDouble("intensity").toFloat().coerceIn(0f, 1f) else fx.intensity,
+                                paramA = if (args.has("paramA")) args.optDouble("paramA").toFloat().coerceIn(0f, 1f) else fx.paramA,
+                                paramB = if (args.has("paramB")) args.optDouble("paramB").toFloat().coerceIn(0f, 1f) else fx.paramB,
+                                enabled = if (args.has("enabled")) args.optBoolean("enabled", fx.enabled) else fx.enabled
+                            )
+                        }
+                        JSONObject().put("ok", true).put("effectId", effectId).put("target", targetLayerId ?: "master")
+                    }
+                }
+            }
+            "remove_effect" -> {
+                val effectId = args.optString("effectId").trim()
+                val targetRaw = args.optString("target", "master").trim()
+                val targetLayerId = if (targetRaw.isBlank() || targetRaw.equals("master", ignoreCase = true)) null else targetRaw
+                pulseMcpCursor(0.84f, 0.72f, "MCP · remove_effect", effectId.take(8))
+                removeEffect(targetLayerId, effectId)
+                JSONObject().put("ok", true).put("removedEffectId", effectId).put("target", targetLayerId ?: "master")
+            }
+            "clear_effects" -> {
+                val targetRaw = args.optString("target", "master").trim()
+                val targetLayerId = if (targetRaw.isBlank() || targetRaw.equals("master", ignoreCase = true)) null else targetRaw
+                pulseMcpCursor(0.50f, 0.76f, "MCP · clear_effects", targetLayerId ?: "master")
+                clearEffects(targetLayerId)
+                JSONObject().put("ok", true).put("target", targetLayerId ?: "master")
+            }
+            // ---- Keyframes & Speed Curves ----
             "add_keyframe" -> {
                 val targetId = args.optString("layerId").ifBlank { _selectedLayerId.value ?: "" }
                 val prop = runCatching { AnimatableProperty.valueOf(args.optString("property", "ROTATION").uppercase()) }.getOrDefault(AnimatableProperty.ROTATION)
@@ -1041,28 +1418,89 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     c.copy(
                         exposure = if (args.has("exposure")) args.optDouble("exposure").toFloat().coerceIn(-1f, 1f) else c.exposure,
                         contrast = if (args.has("contrast")) args.optDouble("contrast").toFloat().coerceIn(0.2f, 2.2f) else c.contrast,
+                        highlights = if (args.has("highlights")) args.optDouble("highlights").toFloat().coerceIn(-1f, 1f) else c.highlights,
+                        shadows = if (args.has("shadows")) args.optDouble("shadows").toFloat().coerceIn(-1f, 1f) else c.shadows,
                         grain = if (args.has("grain")) args.optDouble("grain").toFloat().coerceIn(0f, 1f) else c.grain,
                         vignette = if (args.has("vignette")) args.optDouble("vignette").toFloat().coerceIn(0f, 1f) else c.vignette,
                         saturation = if (args.has("saturation")) args.optDouble("saturation").toFloat().coerceIn(0f, 2f) else c.saturation,
                         temperature = if (args.has("temperature")) args.optDouble("temperature").toFloat().coerceIn(-1f, 1f) else c.temperature,
+                        tint = if (args.has("tint")) args.optDouble("tint").toFloat().coerceIn(-1f, 1f) else c.tint,
+                        fade = if (args.has("fade")) args.optDouble("fade").toFloat().coerceIn(0f, 1f) else c.fade,
                         monochrome = if (args.has("monochrome")) args.optBoolean("monochrome") else c.monochrome
                     )
                 }
                 JSONObject().put("ok", true).put("updatedGrade", true)
             }
             "set_gradient" -> {
-                val targetId = args.optString("layerId").ifBlank { _selectedLayerId.value ?: "" }
+                val rawTarget = args.optString("layerId").ifBlank { _selectedLayerId.value ?: "background" }
                 val mode = runCatching { GradientMode.valueOf(args.optString("mode", "LINEAR").uppercase()) }.getOrDefault(GradientMode.LINEAR)
                 val angle = args.optDouble("angleDeg", 45.0).toFloat()
+                val radiusScale = args.optDouble("radiusScale", 1.0).toFloat().coerceIn(0.2f, 2.5f)
                 pulseMcpCursor(0.50f, 0.30f, "MCP · gradient", "${mode.label} ${angle.toInt()}°")
-                updateLayer(targetId) { l -> l.copy(gradient = l.gradient.copy(mode = mode, angleDeg = angle)) }
-                JSONObject().put("ok", true).put("mode", mode.name).put("angleDeg", angle.toDouble())
+                if (rawTarget.equals("background", ignoreCase = true) || rawTarget.equals("master", ignoreCase = true)) {
+                    mutateProject { p ->
+                        p.copy(
+                            backgroundGradient = p.backgroundGradient.copy(
+                                mode = mode,
+                                angleDeg = angle,
+                                radiusScale = if (args.has("radiusScale")) radiusScale else p.backgroundGradient.radiusScale
+                            )
+                        )
+                    }
+                    JSONObject().put("ok", true).put("target", "background").put("mode", mode.name).put("angleDeg", angle.toDouble())
+                } else {
+                    updateLayer(rawTarget) { l ->
+                        l.copy(
+                            gradient = l.gradient.copy(
+                                mode = mode,
+                                angleDeg = angle,
+                                radiusScale = if (args.has("radiusScale")) radiusScale else l.gradient.radiusScale
+                            )
+                        )
+                    }
+                    JSONObject().put("ok", true).put("target", rawTarget).put("mode", mode.name).put("angleDeg", angle.toDouble())
+                }
             }
             "add_effect_node" -> {
                 val type = runCatching { NodeType.valueOf(args.optString("nodeType", "FILM_GRAIN").uppercase()) }.getOrDefault(NodeType.FILM_GRAIN)
-                pulseMcpCursor(0.62f, 0.68f, "MCP · + Node", type.label)
+                val customTitle = args.optString("title", "").ifBlank { null }
+                pulseMcpCursor(0.62f, 0.68f, "MCP · + Node", customTitle ?: type.label)
                 addNode(type)
-                JSONObject().put("ok", true).put("nodeId", _selectedNodeId.value).put("type", type.name)
+                val nodeId = _selectedNodeId.value
+                if (nodeId != null && (customTitle != null || args.has("paramValue"))) {
+                    mutateProject(recordHistory = false) { p ->
+                        p.copy(nodes = p.nodes.map { n ->
+                            if (n.id != nodeId) n else n.copy(
+                                title = customTitle ?: n.title,
+                                paramValue = if (args.has("paramValue")) args.optDouble("paramValue").toFloat().coerceIn(0f, 1f) else n.paramValue
+                            )
+                        })
+                    }
+                }
+                JSONObject().put("ok", true).put("nodeId", nodeId).put("type", type.name)
+            }
+            "update_node" -> {
+                val nodeId = args.optString("nodeId").ifBlank { _selectedNodeId.value ?: "" }
+                if (project.nodes.none { it.id == nodeId }) {
+                    JSONObject().put("isError", true).put("message", "Node not found: $nodeId")
+                } else {
+                    pulseMcpCursor(0.54f, 0.68f, "MCP · update_node", nodeId.take(8))
+                    mutateProject { p ->
+                        p.copy(nodes = p.nodes.map { n ->
+                            if (n.id != nodeId) n else n.copy(
+                                paramValue = if (args.has("paramValue")) args.optDouble("paramValue").toFloat().coerceIn(0f, 1f) else n.paramValue,
+                                bypassed = if (args.has("bypassed")) args.optBoolean("bypassed", n.bypassed) else n.bypassed
+                            )
+                        })
+                    }
+                    JSONObject().put("ok", true).put("nodeId", nodeId)
+                }
+            }
+            "delete_node" -> {
+                val nodeId = args.optString("nodeId").ifBlank { _selectedNodeId.value ?: "" }
+                pulseMcpCursor(0.84f, 0.68f, "MCP · delete_node", nodeId.take(8))
+                deleteNode(nodeId)
+                JSONObject().put("ok", true).put("deletedNodeId", nodeId)
             }
             "connect_nodes" -> {
                 val fromId = args.optString("fromNodeId")
@@ -1073,7 +1511,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
             "seek_playhead" -> {
                 val t = args.optLong("timeMs", 0L)
-                val normT = (t.toFloat() / project.durationMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
+                val normT = (t.toFloat() / maxOf(project.durationMs, t, 1L)).coerceIn(0f, 1f)
                 pulseMcpCursor(0.28f + normT * 0.58f, 0.56f, "MCP · seek", KeyframeEngine.formatTimecode(t, project.fps))
                 seekTo(t)
                 JSONObject().put("ok", true).put("playheadMs", _playheadMs.value)

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -41,17 +42,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.model.*
 import com.example.ui.theme.*
-import kotlin.math.abs
 import kotlin.math.ceil
 
 /**
  * Multi-track keyframe timeline with:
  * - Structured non-overflowing transport & clip action rows
- * - Real Add / Remove / Prev / Next / Delete keyframe controls
+ * - Keyframe jump controls + sleek custom-styled value slider (keyframe toggle sits above timeline in EditorScreen)
  * - Locked horizontal ruler-to-track and vertical header-to-track scrolling
  * - Adaptive Canvas ruler scaling cleanly for unlimited project durations
  * - Working layer lock, visibility, split, duplicate, and delete actions
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TimelinePanel(
     project: VideoProject,
@@ -67,7 +68,6 @@ fun TimelinePanel(
     onSelectLayer: (String) -> Unit,
     onSelectProperty: (AnimatableProperty) -> Unit,
     onSelectKeyframe: (String?) -> Unit,
-    onAddOrToggleKeyframe: () -> Unit,
     onMoveKeyframe: (String, String, Long) -> Unit,
     onDeleteKeyframe: (String, String) -> Unit,
     onJumpKeyframe: (Int) -> Unit,
@@ -78,6 +78,7 @@ fun TimelinePanel(
     onToggleVisibility: (String) -> Unit,
     onToggleLock: (String) -> Unit,
     onOpenSpeedGraph: () -> Unit,
+    onImportClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val haptic = LocalHapticFeedback.current
@@ -91,7 +92,7 @@ fun TimelinePanel(
     val pxPerSecond = with(density) { dpPerSecond.dp.toPx() }
     val durationSec = (project.durationMs / 1000f).coerceAtLeast(1f)
     val totalWidthDp = ((durationSec + 1.5f) * dpPerSecond).dp.coerceAtLeast(320.dp)
-    val headerWidth = 114.dp
+    val headerWidth = 132.dp
     val rowHeight = 48.dp
     val rulerHeight = 32.dp
 
@@ -104,10 +105,6 @@ fun TimelinePanel(
     val selectedKeyframe = remember(selectedLayer, selectedKeyframeId) {
         selectedLayer?.keyframes?.find { it.id == selectedKeyframeId }
     }
-    val localTimeMs = selectedLayer?.let { (playheadMs - it.startMs).coerceIn(0L, it.durationMs) } ?: 0L
-    val hasKeyAtPlayhead = selectedLayer?.keyframes?.any {
-        it.property == selectedProperty && abs(it.timeMs - localTimeMs) <= 55L
-    } == true
 
     val evalState = selectedLayer?.let { KeyframeEngine.evaluateLayerAt(it, playheadMs) }
     val liveValue = when (selectedProperty) {
@@ -131,7 +128,7 @@ fun TimelinePanel(
             .fillMaxSize()
             .background(MatteGraphite.copy(alpha = 0.96f))
     ) {
-        // 1. Transport Bar (clean spacing, zero overflow on compact screens)
+        // 1. Transport Bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -192,10 +189,9 @@ fun TimelinePanel(
             }
         }
 
-        // 2. Selected Layer Actions & Keyframe Controls
+        // 2. Selected Layer Keyframe Navigation + Sleek Value Slider + Property Chips
         if (selectedLayer != null) {
             HorizontalDivider(color = HairlineInk.copy(alpha = 0.4f))
-            // Keyframe Navigation + Toggle + Live Value Slider
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -213,56 +209,15 @@ fun TimelinePanel(
                     Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, contentDescription = "Previous keyframe", tint = SilverChalk)
                 }
 
-                Surface(
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        onAddOrToggleKeyframe()
-                    },
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (hasKeyAtPlayhead) AlabasterInk else ElevatedAsh,
-                    border = BorderStroke(1.dp, if (hasKeyAtPlayhead) AlabasterInk else SilverChalk.copy(alpha = 0.65f)),
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("kf_toggle_button")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        DiamondGlyph(
-                            filled = hasKeyAtPlayhead,
-                            color = if (hasKeyAtPlayhead) ObsidianCharcoal else AlabasterInk
-                        )
-                        Spacer(Modifier.width(5.dp))
-                        Text(
-                            text = if (hasKeyAtPlayhead) "KEYED" else "+ KEY",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                            color = if (hasKeyAtPlayhead) ObsidianCharcoal else AlabasterInk,
-                            maxLines = 1
-                        )
-                    }
-                }
-
-                IconButton(
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onJumpKeyframe(+1)
-                    },
-                    modifier = Modifier.testTag("kf_next_button")
-                ) {
-                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = "Next keyframe", tint = SilverChalk)
-                }
-
-                Spacer(Modifier.width(4.dp))
-
                 Column(
                     modifier = Modifier
                         .weight(1f)
-                        .padding(end = 8.dp)
+                        .padding(horizontal = 4.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
                             selectedProperty.shortLabel,
@@ -275,18 +230,57 @@ fun TimelinePanel(
                             color = AlabasterInk
                         )
                     }
+                    val sliderVal = liveValue.coerceIn(selectedProperty.minValue, selectedProperty.maxValue)
                     Slider(
-                        value = liveValue.coerceIn(selectedProperty.minValue, selectedProperty.maxValue),
+                        value = sliderVal,
                         onValueChange = { onUpdatePropertyValue(selectedProperty, it) },
                         valueRange = selectedProperty.minValue..selectedProperty.maxValue,
+                        thumb = {
+                            Box(
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .clip(CircleShape)
+                                    .background(AlabasterInk)
+                                    .border(2.dp, ObsidianCharcoal, CircleShape)
+                            )
+                        },
+                        track = { sliderState ->
+                            val fraction = ((sliderState.value - sliderState.valueRange.start) /
+                                (sliderState.valueRange.endInclusive - sliderState.valueRange.start).coerceAtLeast(0.0001f))
+                                .coerceIn(0f, 1f)
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(4.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(HairlineInk)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(fraction)
+                                        .fillMaxHeight()
+                                        .background(AlabasterInk)
+                                )
+                            }
+                        },
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("kf_value_slider")
                     )
                 }
+
+                IconButton(
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onJumpKeyframe(+1)
+                    },
+                    modifier = Modifier.testTag("kf_next_button")
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = "Next keyframe", tint = SilverChalk)
+                }
             }
 
-            // Property Selector Chips + Selected Clip Quick Actions
+            // Property Selector Chips
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -419,7 +413,6 @@ fun TimelinePanel(
                 .height(rulerHeight)
                 .background(DarkroomSurface)
         ) {
-            // Zoom Toggle Corner (48dp accessible target spanning corner width)
             Box(
                 modifier = Modifier
                     .width(headerWidth)
@@ -448,7 +441,6 @@ fun TimelinePanel(
                 }
             }
 
-            // Adaptive Scrubbing Ruler + Playhead Cap
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -532,7 +524,7 @@ fun TimelinePanel(
             }
         }
 
-        // 4. Unified Vertically Scrolling Layer Headers + Tracks (100% locked vertical & horizontal sync)
+        // 4. Unified Vertically Scrolling Layer Headers + Tracks
         if (orderedLayers.isEmpty()) {
             Box(
                 modifier = Modifier
@@ -546,7 +538,18 @@ fun TimelinePanel(
                     Spacer(Modifier.height(6.dp))
                     Text("Timeline Empty", style = MaterialTheme.typography.titleSmall, color = SilverChalk)
                     Spacer(Modifier.height(2.dp))
-                    Text("Open Shapes to add vectors, text, or import media.", style = MaterialTheme.typography.bodySmall, color = StoneGray)
+                    Text("Import an image or video, or open Add for shapes & text.", style = MaterialTheme.typography.bodySmall, color = StoneGray)
+                    Spacer(Modifier.height(10.dp))
+                    Button(
+                        onClick = onImportClick,
+                        colors = ButtonDefaults.buttonColors(containerColor = AlabasterInk, contentColor = ObsidianCharcoal),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("timeline_empty_import_button")
+                    ) {
+                        Icon(Icons.Rounded.AddPhotoAlternate, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Import Media", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold))
+                    }
                 }
             }
         } else {
@@ -556,7 +559,7 @@ fun TimelinePanel(
                     .fillMaxWidth()
                     .verticalScroll(vScroll)
             ) {
-                // Fixed Left Layer Headers
+                // Fixed Left Layer Headers (widened cleanly so name & keyframe count never truncate)
                 Column(
                     modifier = Modifier
                         .width(headerWidth)
@@ -603,7 +606,9 @@ fun TimelinePanel(
                                     "${layer.type.label} · ${layer.keyframes.size}◆",
                                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
                                     color = PewterMuted,
-                                    maxLines = 1
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                             IconButton(
@@ -645,7 +650,6 @@ fun TimelinePanel(
                                         .background(if (isSel) ElevatedAsh.copy(alpha = 0.32f) else Color.Transparent)
                                         .clickable { onSelectLayer(layer.id) }
                                 ) {
-                                    // Clip bar vertically centered in 48dp row
                                     Box(
                                         modifier = Modifier
                                             .offset(x = startX.dp, y = 8.dp)
@@ -671,7 +675,6 @@ fun TimelinePanel(
                                         )
                                     }
 
-                                    // Keyframe diamonds centered vertically inside 48dp row at exact timestamp
                                     layer.keyframes.forEach { kf ->
                                         val isActiveProp = kf.property == selectedProperty && isSel
                                         val isSelectedKf = kf.id == selectedKeyframeId
@@ -720,12 +723,8 @@ fun TimelinePanel(
                             }
                         }
 
-                        // Continuous Vertical Playhead Line matching pinned ruler
                         val needleX = (playheadMs / 1000f) * dpPerSecond
-                        Box(
-                            modifier = Modifier
-                                .matchParentSize()
-                        ) {
+                        Box(modifier = Modifier.matchParentSize()) {
                             Box(
                                 modifier = Modifier
                                     .offset(x = needleX.dp)

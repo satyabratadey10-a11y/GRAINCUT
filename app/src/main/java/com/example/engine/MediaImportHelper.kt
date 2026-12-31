@@ -111,4 +111,15 @@ object MediaImportHelper {
             context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
         }
     }.getOrNull()
+
+    fun loadVideoFrameAtMs(context: Context, uriString: String, timeMs: Long): Bitmap? = runCatching {
+        val uri = Uri.parse(uriString)
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(context, uri)
+            retriever.getFrameAtTime(timeMs.coerceAtLeast(0L) * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }.getOrNull()
 }

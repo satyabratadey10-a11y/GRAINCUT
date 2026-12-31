@@ -20,6 +20,7 @@ import android.graphics.SweepGradient
 import android.graphics.Typeface
 import com.example.model.ColorGrade
 import com.example.model.EditorLayer
+import com.example.model.EffectType
 import com.example.model.EvaluatedLayerState
 import com.example.model.GradientConfig
 import com.example.model.GradientMode
@@ -221,7 +222,8 @@ object FrameRenderer {
         height: Float,
         project: VideoProject,
         timeMs: Long,
-        bitmapLookup: (EditorLayer) -> Bitmap?
+        bitmapLookup: (EditorLayer) -> Bitmap?,
+        highQualityExport: Boolean = false
     ) {
         // 1. Background gradient
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -249,33 +251,58 @@ object FrameRenderer {
             canvas.scale(s, s, width * 0.5f, height * 0.5f)
         }
 
-        // 2. Render each active layer sorted by zIndex (with real soft-focus pass when Lens Blur node is active)
+        val activeMasterFx = project.effects.filter { it.enabled && it.intensity > 0.01f }
+        val needsPostPass = activeMasterFx.any {
+            it.type != EffectType.SHAKE && it.type != EffectType.S_SHAKE
+        }
         val orderedLayers = project.layers.sortedBy { it.zIndex }
         val blurAmount = nodeBlur?.paramValue?.coerceIn(0f, 1f) ?: 0f
-        if (blurAmount > 0.03f && width >= 32f && height >= 32f) {
-            val maxDim = 420f
-            val scaleDown = (1f - blurAmount * 0.88f).coerceIn(0.08f, 0.75f)
+
+        if (activeMasterFx.isNotEmpty()) {
+            EffectsRenderer.applyTransformEffects(canvas, width, height, activeMasterFx, timeMs)
+        }
+
+        // 2. Render each active layer sorted by zIndex (offscreen when Lens Blur or master post FX active)
+        if ((blurAmount > 0.03f || needsPostPass) && width >= 32f && height >= 32f) {
+            val maxDim = if (highQualityExport) maxOf(width, height).coerceAtMost(3840f) else 480f
+            val blurScale = if (blurAmount > 0.03f) (1f - blurAmount * 0.88f).coerceIn(0.08f, 0.75f) else 1f
             val baseScale = min(1f, maxDim / maxOf(width, height))
-            val bw = (width * baseScale * scaleDown).toInt().coerceAtLeast(16)
-            val bh = (height * baseScale * scaleDown).toInt().coerceAtLeast(16)
+            val bw = (width * baseScale * blurScale).toInt().coerceAtLeast(16)
+            val bh = (height * baseScale * blurScale).toInt().coerceAtLeast(16)
             val offBmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
-            val offCanvas = Canvas(offBmp)
-            offCanvas.scale(bw / width, bh / height)
-            for (layer in orderedLayers) {
-                if (!KeyframeEngine.isLayerActiveAt(layer, timeMs)) continue
-                if (layer.type == LayerType.AUDIO) continue
-                val eval = KeyframeEngine.evaluateLayerAt(layer, timeMs)
-                drawLayer(offCanvas, width, height, layer, eval, project.colorGrade, gradeMatrix, nodeGlow?.paramValue ?: 0f, bitmapLookup(layer))
+            try {
+                val offCanvas = Canvas(offBmp)
+                offCanvas.scale(bw / width, bh / height)
+                // Include background inside offscreen pass so shakes/glows/glitches blend seamlessly
+                offCanvas.drawRect(0f, 0f, width, height, bgPaint)
+                for (layer in orderedLayers) {
+                    if (!KeyframeEngine.isLayerActiveAt(layer, timeMs)) continue
+                    if (layer.type == LayerType.AUDIO) continue
+                    val eval = KeyframeEngine.evaluateLayerAt(layer, timeMs)
+                    drawLayerWithEffects(
+                        offCanvas, width, height, layer, eval, project.colorGrade,
+                        gradeMatrix, nodeGlow?.paramValue ?: 0f, bitmapLookup(layer), timeMs,
+                        highQualityExport = highQualityExport
+                    )
+                }
+                if (needsPostPass) {
+                    EffectsRenderer.applyPostEffects(canvas, width, height, offBmp, activeMasterFx, timeMs)
+                } else {
+                    canvas.drawBitmap(offBmp, null, RectF(0f, 0f, width, height), Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+                }
+            } finally {
+                offBmp.recycle()
             }
-            val blurPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-            canvas.drawBitmap(offBmp, null, RectF(0f, 0f, width, height), blurPaint)
-            offBmp.recycle()
         } else {
             for (layer in orderedLayers) {
                 if (!KeyframeEngine.isLayerActiveAt(layer, timeMs)) continue
                 if (layer.type == LayerType.AUDIO) continue
                 val eval = KeyframeEngine.evaluateLayerAt(layer, timeMs)
-                drawLayer(canvas, width, height, layer, eval, project.colorGrade, gradeMatrix, nodeGlow?.paramValue ?: 0f, bitmapLookup(layer))
+                drawLayerWithEffects(
+                    canvas, width, height, layer, eval, project.colorGrade,
+                    gradeMatrix, nodeGlow?.paramValue ?: 0f, bitmapLookup(layer), timeMs,
+                    highQualityExport = highQualityExport
+                )
             }
         }
         canvas.restoreToCount(saveCount)
@@ -349,6 +376,49 @@ object FrameRenderer {
             }
             canvas.drawRect(0f, 0f, width, height, vigPaint)
         }
+    }
+
+    private fun drawLayerWithEffects(
+        canvas: Canvas,
+        canvasW: Float,
+        canvasH: Float,
+        layer: EditorLayer,
+        eval: EvaluatedLayerState,
+        grade: ColorGrade,
+        gradeMatrix: ColorMatrix,
+        glowAmount: Float,
+        bitmap: Bitmap?,
+        timeMs: Long,
+        highQualityExport: Boolean = false
+    ) {
+        val activeFx = layer.effects.filter { it.enabled && it.intensity > 0.01f }
+        if (activeFx.isEmpty()) {
+            drawLayer(canvas, canvasW, canvasH, layer, eval, grade, gradeMatrix, glowAmount, bitmap)
+            return
+        }
+        val needsOffscreen = activeFx.any {
+            it.type != com.example.model.EffectType.SHAKE && it.type != com.example.model.EffectType.S_SHAKE
+        }
+        val save = canvas.save()
+        EffectsRenderer.applyTransformEffects(canvas, canvasW, canvasH, activeFx, timeMs)
+        if (needsOffscreen && canvasW >= 32f && canvasH >= 32f) {
+            val maxDim = if (highQualityExport) maxOf(canvasW, canvasH).coerceAtMost(3840f) else 440f
+            val baseScale = min(1f, maxDim / maxOf(canvasW, canvasH))
+            val bw = (canvasW * baseScale).toInt().coerceAtLeast(16)
+            val bh = (canvasH * baseScale).toInt().coerceAtLeast(16)
+            val offBmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+            try {
+                val offCanvas = Canvas(offBmp)
+                offCanvas.scale(bw / canvasW, bh / canvasH)
+                drawLayer(offCanvas, canvasW, canvasH, layer, eval, grade, gradeMatrix, glowAmount, bitmap)
+                EffectsRenderer.applyPostEffects(canvas, canvasW, canvasH, offBmp, activeFx, timeMs)
+            } finally {
+                offBmp.recycle()
+            }
+        } else {
+            drawLayer(canvas, canvasW, canvasH, layer, eval, grade, gradeMatrix, glowAmount, bitmap)
+        }
+        canvas.restoreToCount(save)
     }
 
     private fun drawLayer(

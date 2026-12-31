@@ -3,10 +3,14 @@ package com.example.ui.screens
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -19,6 +23,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -31,14 +37,15 @@ import com.example.model.*
 import com.example.ui.editor.*
 import com.example.ui.theme.*
 import com.example.viewmodel.StudioViewModel
+import kotlin.math.abs
 
 /**
  * Screen 2: GrainCut Editor Studio
- * Minimal textured monochrome Alight Motion-style layout combining:
+ * Minimal textured monochrome Alight Motion-style layout:
  * - Top compact studio toolbar (Back, Title, Undo/Redo, Export MP4)
- * - Upper interactive 60fps Preview Canvas with touch pan/pinch/rotate
- * - Evenly aligned 6-tool workspace tab bar (Timeline, Speed, Nodes, Color, Shapes, MCP)
- * - Full lower interactive workspace panel
+ * - Upper interactive 60fps Preview Canvas with compact Keyframe IconButton docked at bottom-right above Timeline
+ * - Lower interactive studio workspace panel
+ * - Bottom 6-tool mode bar anchored above the Android navigation bar
  */
 @Composable
 fun EditorScreen(
@@ -65,10 +72,33 @@ fun EditorScreen(
     val haptic = LocalHapticFeedback.current
     var showExportSheet by remember { mutableStateOf(false) }
 
+    val selectedLayer = remember(project.layers, selectedLayerId) {
+        project.layers.find { it.id == selectedLayerId }
+    }
+    val localTimeMs = selectedLayer?.let { (playheadMs - it.startMs).coerceIn(0L, it.durationMs) } ?: 0L
+    val hasKeyAtPlayhead = selectedLayer?.keyframes?.any {
+        it.property == selectedProperty && abs(it.timeMs - localTimeMs) <= 55L
+    } == true
+
     BackHandler(onBack = onBack)
 
-    // Zero-permission Android document picker for mp4, mp3, wav, jpg, png, etc.
-    val importLauncher = rememberLauncherForActivityResult(
+    // Zero-permission Android Photo Picker for images & videos + SAF picker for audio/files
+    val imagePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) vm.importMediaUri(uri)
+    }
+    val videoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) vm.importMediaUri(uri)
+    }
+    val visualPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) vm.importMediaUri(uri)
+    }
+    val audioDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) vm.importMediaUri(uri)
@@ -78,7 +108,9 @@ fun EditorScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .windowInsetsPadding(
+                    WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                )
         ) {
             // 1. Compact Studio Top Bar
             Row(
@@ -168,88 +200,74 @@ fun EditorScreen(
                 }
             }
 
-            // 2. Interactive 60fps Composition Preview Canvas
-            PreviewCanvas(
-                project = project,
-                playheadMs = playheadMs,
-                selectedLayerId = selectedLayerId,
-                bitmapCache = bitmapCache,
-                onTouchTransform = vm::applyTouchTransform,
+            // 2. Interactive 60fps Composition Preview Canvas + Keyframe Diamond IconButton at bottom-right above Timeline
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(0.43f)
-            )
-
-            // 3. Balanced Edge-to-Edge Workspace Mode Bar (all 6 tools aligned & visible)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(ObsidianCharcoal)
-                    .border(width = 0.6.dp, color = HairlineInk.copy(alpha = 0.7f))
-                    .padding(horizontal = 4.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .weight(0.38f)
             ) {
-                EditorWorkspaceTab.entries.forEach { tab ->
-                    val selected = tab == activeTab
-                    val icon = tabIcon(tab)
+                PreviewCanvas(
+                    project = project,
+                    playheadMs = playheadMs,
+                    selectedLayerId = selectedLayerId,
+                    bitmapCache = bitmapCache,
+                    onTouchTransform = vm::applyTouchTransform,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(bottom = if (activeTab == EditorWorkspaceTab.TIMELINE && selectedLayer != null) 22.dp else 0.dp)
+                )
+
+                if (activeTab == EditorWorkspaceTab.TIMELINE && selectedLayer != null) {
                     Surface(
                         onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            vm.setActiveTab(tab)
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            vm.addOrToggleKeyframeAtPlayhead()
                         },
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (selected) AlabasterInk else Color.Transparent,
+                        shape = CircleShape,
+                        color = if (hasKeyAtPlayhead) AlabasterInk else DarkroomSurface,
+                        border = BorderStroke(1.4.dp, if (hasKeyAtPlayhead) AlabasterInk else SilverChalk.copy(alpha = 0.85f)),
+                        shadowElevation = 4.dp,
                         modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .testTag("tab_${tab.name.lowercase()}")
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 12.dp, bottom = 2.dp)
+                            .size(48.dp)
+                            .testTag("kf_toggle_button")
                     ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 6.dp, horizontal = 2.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Box(contentAlignment = Alignment.TopEnd) {
-                                Icon(
-                                    icon,
-                                    contentDescription = tab.label,
-                                    tint = if (selected) ObsidianCharcoal else SilverChalk,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                if (tab == EditorWorkspaceTab.MCP && mcpState.running) {
-                                    Box(
-                                        modifier = Modifier
-                                            .offset(x = 3.dp, y = (-2).dp)
-                                            .size(6.dp)
-                                            .clip(RoundedCornerShape(3.dp))
-                                            .background(if (selected) ObsidianCharcoal else AlabasterInk)
-                                    )
+                        Box(contentAlignment = Alignment.Center) {
+                            Canvas(modifier = Modifier.size(18.dp)) {
+                                val w = size.width
+                                val h = size.height
+                                val path = Path().apply {
+                                    moveTo(w * 0.5f, 0f)
+                                    lineTo(w, h * 0.5f)
+                                    lineTo(w * 0.5f, h)
+                                    lineTo(0f, h * 0.5f)
+                                    close()
+                                }
+                                if (hasKeyAtPlayhead) {
+                                    drawPath(path, color = ObsidianCharcoal)
+                                } else {
+                                    drawPath(path, color = AlabasterInk, style = Stroke(width = 1.8.dp.toPx()))
                                 }
                             }
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                tab.label,
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                                ),
-                                color = if (selected) ObsidianCharcoal else StoneGray,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Clip
-                            )
+                            if (!hasKeyAtPlayhead) {
+                                Icon(
+                                    Icons.Rounded.Add,
+                                    contentDescription = "Add keyframe",
+                                    tint = AlabasterInk,
+                                    modifier = Modifier.size(10.dp)
+                                )
+                            }
                         }
                     }
                 }
             }
 
-            // 4. Lower Interactive Studio Workspace Panel
+            // 3. Lower Interactive Studio Workspace Panel
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(0.57f)
+                    .weight(0.62f)
             ) {
                 when (activeTab) {
                     EditorWorkspaceTab.TIMELINE -> TimelinePanel(
@@ -266,7 +284,6 @@ fun EditorScreen(
                         onSelectLayer = vm::selectLayer,
                         onSelectProperty = vm::selectProperty,
                         onSelectKeyframe = vm::selectKeyframe,
-                        onAddOrToggleKeyframe = vm::addOrToggleKeyframeAtPlayhead,
                         onMoveKeyframe = vm::moveKeyframe,
                         onDeleteKeyframe = vm::deleteKeyframe,
                         onJumpKeyframe = vm::jumpToAdjacentKeyframe,
@@ -276,7 +293,19 @@ fun EditorScreen(
                         onDeleteLayer = vm::deleteSelectedLayer,
                         onToggleVisibility = vm::toggleLayerVisibility,
                         onToggleLock = vm::toggleLayerLock,
-                        onOpenSpeedGraph = { vm.setActiveTab(EditorWorkspaceTab.GRAPH) }
+                        onOpenSpeedGraph = { vm.setActiveTab(EditorWorkspaceTab.GRAPH) },
+                        onImportClick = {
+                            visualPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                            )
+                        }
+                    )
+                    EditorWorkspaceTab.FX -> EffectsPanel(
+                        project = project,
+                        selectedLayerId = selectedLayerId,
+                        onAddEffect = vm::addEffect,
+                        onUpdateEffect = vm::updateEffect,
+                        onRemoveEffect = vm::removeEffect
                     )
                     EditorWorkspaceTab.GRAPH -> SpeedGraphPanel(
                         project = project,
@@ -311,7 +340,17 @@ fun EditorScreen(
                         selectedLayerId = selectedLayerId,
                         onAddShape = vm::addShapeLayer,
                         onAddText = vm::addTextLayer,
-                        onImportMediaClick = { importLauncher.launch(MediaImportHelper.supportedMimeTypes) },
+                        onImportImageClick = {
+                            imagePickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        onImportVideoClick = {
+                            videoPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                            )
+                        },
+                        onImportAudioClick = { audioDocumentLauncher.launch(MediaImportHelper.supportedMimeTypes) },
                         onUpdateShape = vm::updateSelectedLayerShape,
                         onUpdateLayer = { id, block -> vm.updateLayer(id, recordHistory = false, block) }
                     )
@@ -323,6 +362,78 @@ fun EditorScreen(
                         onClearLogs = vm::clearMcpLogs,
                         onRunLocalTest = vm::runLocalMcpTest
                     )
+                }
+            }
+
+            // 4. Bottom-Docked 6-Tool Mode Bar (anchored right above the system navigation bar)
+            Surface(
+                color = ObsidianCharcoal,
+                tonalElevation = 0.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(width = 0.6.dp, color = HairlineInk.copy(alpha = 0.7f))
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .windowInsetsPadding(WindowInsets.navigationBars)
+                        .padding(horizontal = 4.dp, vertical = 5.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    EditorWorkspaceTab.entries.forEach { tab ->
+                        val selected = tab == activeTab
+                        val icon = tabIcon(tab)
+                        Surface(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                vm.setActiveTab(tab)
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) AlabasterInk else Color.Transparent,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("tab_${tab.name.lowercase()}")
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 6.dp, horizontal = 2.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center
+                            ) {
+                                Box(contentAlignment = Alignment.TopEnd) {
+                                    Icon(
+                                        icon,
+                                        contentDescription = tab.label,
+                                        tint = if (selected) ObsidianCharcoal else SilverChalk,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    if (tab == EditorWorkspaceTab.MCP && mcpState.running) {
+                                        Box(
+                                            modifier = Modifier
+                                                .offset(x = 3.dp, y = (-2).dp)
+                                                .size(6.dp)
+                                                .clip(RoundedCornerShape(3.dp))
+                                                .background(if (selected) ObsidianCharcoal else AlabasterInk)
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    tab.label,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                    ),
+                                    color = if (selected) ObsidianCharcoal else StoneGray,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Clip
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -343,9 +454,10 @@ fun EditorScreen(
 
 private fun tabIcon(tab: EditorWorkspaceTab): ImageVector = when (tab) {
     EditorWorkspaceTab.TIMELINE -> Icons.Rounded.ViewTimeline
+    EditorWorkspaceTab.FX -> Icons.Rounded.AutoAwesome
     EditorWorkspaceTab.GRAPH -> Icons.Rounded.ShowChart
     EditorWorkspaceTab.NODES -> Icons.Rounded.AccountTree
     EditorWorkspaceTab.GRADE -> Icons.Rounded.Tune
-    EditorWorkspaceTab.SHAPES -> Icons.Rounded.Interests
+    EditorWorkspaceTab.SHAPES -> Icons.Rounded.AddBox
     EditorWorkspaceTab.MCP -> Icons.Rounded.Hub
 }

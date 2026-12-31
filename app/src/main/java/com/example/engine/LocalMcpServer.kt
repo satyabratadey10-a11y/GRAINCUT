@@ -317,20 +317,51 @@ class LocalMcpServer(
 
     companion object {
         fun buildToolCatalog(): JSONArray = JSONArray().apply {
+            // Project management
             put(tool("list_projects", "List all saved local projects", emptyList()))
-            put(tool("create_project", "Create and open a new blank composition with unlimited auto-expanding duration (title, aspectRatio, fps)", listOf("title", "aspectRatio", "fps")))
-            put(tool("get_timeline_state", "Read current composition metadata, playhead time, layers, and keyframe counts", emptyList()))
-            put(tool("list_layers", "List all layers with IDs, transforms, shapes, and keyframes", emptyList()))
-            put(tool("add_shape_layer", "Add a custom vector shape layer to the composition", listOf("shapeType", "name", "cornerRadius", "sides")))
-            put(tool("update_layer_transform", "Update base transform properties of a layer", listOf("layerId", "positionX", "positionY", "scale", "rotationDeg", "opacity")))
+            put(tool("create_project", "Create and open a blank empty composition with auto-expanding duration", listOf("title", "aspectRatio", "fps")))
+            put(tool("rename_project", "Rename the active project", listOf("title")))
+            put(tool("set_project_settings", "Update active project aspectRatio, fps, or durationMs", listOf("aspectRatio", "fps", "durationMs")))
+            put(tool("get_timeline_state", "Read current composition metadata, playhead time, layer count, keyframe count, and applied effects count", emptyList()))
+
+            // Layers, Shapes & Text
+            put(tool("list_layers", "List all layers with IDs, types, transforms, effects, and keyframes", emptyList()))
+            put(tool("select_layer", "Select a layer by ID", listOf("layerId")))
+            put(tool("add_shape_layer", "Add a custom vector shape layer (ROUNDED_RECT, CIRCLE, TRIANGLE, STAR, POLYGON, RING, CAPSULE, CROSS, DIAMOND, WAVE)", listOf("shapeType", "name", "cornerRadius", "sides")))
+            put(tool("add_text_layer", "Add a text layer to the composition", listOf("text", "name")))
+            put(tool("update_text_content", "Edit the copy of a text layer", listOf("layerId", "text")))
+            put(tool("update_layer_transform", "Update transform properties (positionX, positionY, scale, rotationDeg, opacity)", listOf("layerId", "positionX", "positionY", "scale", "rotationDeg", "opacity")))
+            put(tool("update_layer_timing", "Update layer startMs, durationMs, blendMode, visible, locked, or zIndex", listOf("layerId", "startMs", "durationMs", "blendMode", "visible", "locked", "zIndex")))
+            put(tool("update_layer_shape", "Update shape properties (widthRatio, heightRatio, cornerRadius, strokeWidth, sides, innerRadius, filled, dashEnabled, shadowBlur)", listOf("layerId", "widthRatio", "heightRatio", "cornerRadius", "strokeWidth", "sides", "innerRadius", "filled", "dashEnabled", "shadowBlur")))
+            put(tool("split_layer", "Split the selected or specified layer at playheadMs", listOf("layerId")))
+            put(tool("duplicate_layer", "Duplicate a layer", listOf("layerId")))
+            put(tool("delete_layer", "Delete a layer by ID", listOf("layerId")))
+
+            // 25 AE & Sapphire-Style Effects (Full Control)
+            put(tool("list_available_effects", "List all 25 available AE & Sapphire-style effects with categories and parameter labels", emptyList()))
+            put(tool("list_applied_effects", "List all effects currently applied to master or a specific layer", listOf("target")))
+            put(tool("add_effect", "Apply one of the 25 effects to 'master' or a layerId (e.g. SHAKE, S_SHAKE, DEEP_GLOW, SOFT_GLOW, S_GLOW, S_GLITCH, S_RAYS, S_FLARE, S_WARP_CHROMA, S_HALATION, etc.)", listOf("effectType", "target", "intensity", "paramA", "paramB")))
+            put(tool("update_effect", "Tune intensity, paramA, paramB, or enabled state of an applied effect", listOf("effectId", "target", "intensity", "paramA", "paramB", "enabled")))
+            put(tool("remove_effect", "Remove an applied effect by effectId", listOf("effectId", "target")))
+            put(tool("clear_effects", "Clear all effects from 'master' or a specified layerId", listOf("target")))
+
+            // Keyframes & Speed Curves
             put(tool("add_keyframe", "Add or replace a keyframe on a layer property at timeMs", listOf("layerId", "property", "timeMs", "value", "easing")))
             put(tool("remove_keyframe", "Delete a keyframe by layerId and keyframeId", listOf("layerId", "keyframeId")))
             put(tool("set_speed_curve", "Set Cubic Bezier control points (x1,y1,x2,y2) on a keyframe segment", listOf("layerId", "keyframeId", "x1", "y1", "x2", "y2")))
-            put(tool("set_color_grade", "Adjust master color grading (exposure, contrast, grain, vignette, saturation, temperature, monochrome)", listOf("exposure", "contrast", "grain", "vignette", "saturation", "temperature", "monochrome")))
-            put(tool("set_gradient", "Configure layer gradient fill mode (SOLID, LINEAR, RADIAL, SWEEP), angleDeg, and stops", listOf("layerId", "mode", "angleDeg")))
-            put(tool("add_effect_node", "Add a node to the effect graph workspace", listOf("nodeType", "title", "paramValue")))
-            put(tool("connect_nodes", "Connect output port of fromNodeId to input port of toNodeId", listOf("fromNodeId", "toNodeId")))
             put(tool("seek_playhead", "Move timeline playhead to timeMs", listOf("timeMs")))
+
+            // Color Grading & Gradients
+            put(tool("set_color_grade", "Adjust master color grading (exposure, contrast, highlights, shadows, grain, vignette, saturation, temperature, tint, fade, monochrome)", listOf("exposure", "contrast", "highlights", "shadows", "grain", "vignette", "saturation", "temperature", "tint", "fade", "monochrome")))
+            put(tool("set_gradient", "Configure layer or background gradient (target: 'background' or layerId; mode: SOLID, LINEAR, RADIAL, SWEEP; angleDeg, radiusScale)", listOf("layerId", "mode", "angleDeg", "radiusScale")))
+
+            // Node Workspace
+            put(tool("add_effect_node", "Add a node to the effect graph workspace", listOf("nodeType", "title", "paramValue")))
+            put(tool("update_node", "Update node paramValue or bypassed state", listOf("nodeId", "paramValue", "bypassed")))
+            put(tool("delete_node", "Remove a non-IO node from the graph", listOf("nodeId")))
+            put(tool("connect_nodes", "Toggle wire connection from fromNodeId output to toNodeId input", listOf("fromNodeId", "toNodeId")))
+
+            // Export
             put(tool("trigger_export", "Start hardware MP4 export (resolution: UHD_4K, QHD_2K, FHD_1080, HD_720, SD_480; fps: 24/30/60)", listOf("resolution", "fps")))
         }
 
@@ -349,6 +380,16 @@ class LocalMcpServer(
             put(JSONObject().apply {
                 put("uri", "graincut://project/state")
                 put("name", "Active Project State")
+                put("mimeType", "application/json")
+            })
+            put(JSONObject().apply {
+                put("uri", "graincut://effects/catalog")
+                put("name", "25 AE & Sapphire Effects Catalog")
+                put("mimeType", "application/json")
+            })
+            put(JSONObject().apply {
+                put("uri", "graincut://effects/applied")
+                put("name", "Applied Master & Layer Effects")
                 put("mimeType", "application/json")
             })
             put(JSONObject().apply {
