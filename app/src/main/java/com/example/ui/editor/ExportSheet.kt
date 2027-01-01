@@ -24,9 +24,9 @@ import com.example.model.*
 import com.example.ui.theme.*
 
 /**
- * Hardware H.264 MP4 Export Sheet:
+ * RenderRust H.264 MP4 Export Sheet:
  * 5 resolutions (4K 2160p, 2K 1440p, 1080p FHD, 720p HD, 480p SD),
- * up to 60fps rendering, NO watermark, live MediaCodec render progress!
+ * up to 60fps rendering, NO watermark, live RenderRust render progress!
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -65,7 +65,7 @@ fun ExportSheet(
             ) {
                 Column {
                     Text("Export Master MP4", style = MaterialTheme.typography.titleLarge)
-                    Text("Zero watermark · Hardware H.264 · Movies/GrainCut", style = MaterialTheme.typography.labelSmall, color = StoneGray)
+                    Text("Zero watermark · RenderRust H.264 · Movies/GrainCut", style = MaterialTheme.typography.labelSmall, color = StoneGray)
                 }
                 IconButton(onClick = onDismiss, enabled = exportState !is ExportState.Rendering) {
                     Icon(Icons.Rounded.Close, contentDescription = "Close export sheet", tint = SilverChalk)

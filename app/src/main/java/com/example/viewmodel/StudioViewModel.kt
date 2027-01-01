@@ -8,12 +8,27 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.GrainCutDatabase
 import com.example.data.ProjectJsonCodec
 import com.example.data.ProjectRepository
+import com.example.engine.ColorUtil
+import com.example.engine.ExportJobManager
+import com.example.engine.FrameRenderer
+import com.example.engine.GrainCutMcpService
 import com.example.engine.LocalMcpServer
+import com.example.engine.McpFrameRenderer
+import com.example.engine.McpSchemas
 import com.example.engine.MediaImportHelper
 import com.example.engine.VideoExportEngine
+import com.example.engine.WaveformExtractor
+import com.example.engine.WhisperCaptionEngine
 import com.example.model.*
+import android.media.MediaMetadataRetriever
+import android.os.Environment
+import android.util.Base64
+import java.io.ByteArrayOutputStream
+import java.io.File
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -80,6 +95,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val _exportState = MutableStateFlow<ExportState>(ExportState.Idle)
     val exportState: StateFlow<ExportState> = _exportState.asStateFlow()
 
+    private val _captionSettings = MutableStateFlow(CaptionSettings())
+    val captionSettings: StateFlow<CaptionSettings> = _captionSettings.asStateFlow()
+
+    private val _captionBusy = MutableStateFlow(false)
+    val captionBusy: StateFlow<Boolean> = _captionBusy.asStateFlow()
+
+    private val _captionStatus = MutableStateFlow<String?>(null)
+    val captionStatus: StateFlow<String?> = _captionStatus.asStateFlow()
+
     private val _mcpState = MutableStateFlow(McpServerState())
     val mcpState: StateFlow<McpServerState> = _mcpState.asStateFlow()
 
@@ -92,6 +116,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val _bitmapCache = MutableStateFlow<Map<String, Bitmap>>(emptyMap())
     val bitmapCache: StateFlow<Map<String, Bitmap>> = _bitmapCache.asStateFlow()
 
+    private val _waveformCache = MutableStateFlow<Map<String, FloatArray>>(emptyMap())
+    val waveformCache: StateFlow<Map<String, FloatArray>> = _waveformCache.asStateFlow()
+
     private val undoStack = ArrayDeque<VideoProject>()
     private val redoStack = ArrayDeque<VideoProject>()
     private val _canUndo = MutableStateFlow(false)
@@ -103,8 +130,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private var saveJob: Job? = null
     private var cursorHideJob: Job? = null
 
+    // Background scope independent of UI Activity pause/backgrounding so MCP & exports survive screen-off
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     private val mcpServer = LocalMcpServer(
-        scope = viewModelScope,
+        scope = serviceScope,
         onToolCall = ::executeMcpToolCall,
         onReadResource = ::readMcpResource,
         onLog = { entry ->
@@ -120,8 +150,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         },
         onError = { err ->
             _mcpState.update { it.copy(lastError = err, running = if (err != null) false else it.running) }
+        },
+        onBoundAddresses = { addrs ->
+            _mcpState.update { it.copy(boundAddresses = addrs) }
         }
     )
+
+    init {
+        ExportJobManager.ensureLoaded(application)
+    }
 
     private fun pulseMcpCursor(
         normX: Float,
@@ -266,10 +303,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     // ---- Undo / Redo + Auto-Save ----
 
-    private fun mutateProject(recordHistory: Boolean = true, transform: (VideoProject) -> VideoProject) {
+    private fun mutateProject(recordHistory: Boolean = true, immediateSave: Boolean = false, transform: (VideoProject) -> VideoProject) {
         val current = _activeProject.value ?: return
-        val next = transform(current)
-        if (next == current) return
+        val transformed = transform(current)
+        if (transformed == current) return
+        val next = transformed.copy(version = current.version + 1L, updatedAtMs = System.currentTimeMillis())
         if (recordHistory) {
             undoStack.addLast(current)
             if (undoStack.size > 40) undoStack.removeFirst()
@@ -277,13 +315,22 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             updateHistoryFlags()
         }
         _activeProject.value = next
-        scheduleSave(next)
+        if (immediateSave) {
+            saveJob?.cancel()
+            serviceScope.launch { repo.save(next) }
+        } else {
+            scheduleSave(next)
+        }
+    }
+
+    private suspend fun persistProjectNow() {
+        _activeProject.value?.let { repo.save(it) }
     }
 
     private fun scheduleSave(project: VideoProject) {
         saveJob?.cancel()
-        saveJob = viewModelScope.launch {
-            delay(350L)
+        saveJob = serviceScope.launch {
+            delay(250L)
             repo.save(project)
         }
     }
@@ -450,6 +497,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun warmBitmapsFor(layer: EditorLayer) {
+        if ((layer.type == LayerType.AUDIO || layer.type == LayerType.VIDEO) && !layer.mediaUri.isNullOrBlank()) {
+            warmWaveformFor(layer.mediaUri)
+        }
         if (layer.type == LayerType.SHAPE || layer.type == LayerType.TEXT || layer.type == LayerType.AUDIO) return
         val existing = _bitmapCache.value[layer.id]
         if (existing != null && !existing.isRecycled) return
@@ -461,6 +511,20 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
             if (bmp != null) {
                 _bitmapCache.update { it + (layer.id to bmp) }
+            }
+        }
+    }
+
+    private fun warmWaveformFor(mediaUri: String) {
+        if (_waveformCache.value.containsKey(mediaUri)) return
+        WaveformExtractor.getCached(mediaUri)?.let { cached ->
+            _waveformCache.update { it + (mediaUri to cached) }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val peaks = WaveformExtractor.extractNormalizedPeaks(getApplication(), mediaUri)
+            if (peaks != null) {
+                _waveformCache.update { it + (mediaUri to peaks) }
             }
         }
     }
@@ -810,6 +874,192 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         showToast("Cleared effects")
     }
 
+    // ---- Auto Captions (whisper.cpp HTTP / SRT / VAD Align / Live Mic) ----
+
+    fun updateCaptionSettings(transform: (CaptionSettings) -> CaptionSettings) {
+        _captionSettings.update(transform)
+    }
+
+    private fun commitCaptionSegments(
+        segments: List<CaptionSegment>,
+        settings: CaptionSettings = _captionSettings.value,
+        sourceLabel: String
+    ): List<EditorLayer> {
+        val project = _activeProject.value ?: return emptyList()
+        if (segments.isEmpty()) return emptyList()
+        val baseZ = (project.layers.maxOfOrNull { it.zIndex } ?: 0) + 1
+        val newLayers = segments.mapIndexed { idx, seg ->
+            WhisperCaptionEngine.buildCaptionLayer(seg, settings, baseZ + idx)
+        }
+        val maxEnd = newLayers.maxOfOrNull { it.startMs + it.durationMs } ?: project.durationMs
+        mutateProject { p ->
+            p.copy(
+                durationMs = maxOf(p.durationMs, maxEnd),
+                layers = p.layers + newLayers
+            )
+        }
+        newLayers.firstOrNull()?.let {
+            _selectedLayerId.value = it.id
+            seekTo(it.startMs)
+        }
+        _captionStatus.value = "Created ${newLayers.size} editable Text layers ($sourceLabel)"
+        showToast("Added ${newLayers.size} caption layers")
+        return newLayers
+    }
+
+    fun generateCaptionsFromWhisper() {
+        val layerId = _selectedLayerId.value ?: run {
+            _captionStatus.value = "Select a Video or Audio layer first"
+            return
+        }
+        val layer = _activeProject.value?.layers?.find { it.id == layerId } ?: return
+        val mediaUri = layer.mediaUri ?: run {
+            _captionStatus.value = "Selected layer has no audio/video media URI"
+            return
+        }
+        val cfg = _captionSettings.value
+        _captionBusy.value = true
+        _captionStatus.value = "Extracting 16kHz PCM audio from ${layer.name}..."
+        viewModelScope.launch {
+            try {
+                val wav = WhisperCaptionEngine.extractWav16kMono(getApplication(), mediaUri, layer.durationMs)
+                if (wav == null) {
+                    _captionStatus.value = "No decodable audio track found in ${layer.name}"
+                    return@launch
+                }
+                _captionStatus.value = "Posting WAV (${wav.size / 1024} KB) to whisper.cpp server..."
+                val result = WhisperCaptionEngine.transcribeWithWhisperServer(
+                    serverUrl = cfg.whisperServerUrl,
+                    wavBytes = wav,
+                    language = cfg.language,
+                    layerStartMs = layer.startMs,
+                    wordsPerCaption = cfg.wordsPerCaption
+                )
+                result.onSuccess { segs ->
+                    commitCaptionSegments(segs, cfg, "whisper.cpp")
+                }.onFailure { err ->
+                    _captionStatus.value = "whisper.cpp error: ${err.localizedMessage ?: "server unreachable"}"
+                }
+            } finally {
+                _captionBusy.value = false
+            }
+        }
+    }
+
+    fun importCaptionsFromSrt(content: String, layerStartOverrideMs: Long? = null): Int {
+        val selectedStart = layerStartOverrideMs
+            ?: _activeProject.value?.layers?.find { it.id == _selectedLayerId.value }?.startMs
+            ?: 0L
+        val cfg = _captionSettings.value
+        val parsed = WhisperCaptionEngine.splitSegmentsByWordLimit(
+            WhisperCaptionEngine.parseSrtOrVtt(content, selectedStart),
+            cfg.wordsPerCaption
+        )
+        if (parsed.isEmpty()) {
+            _captionStatus.value = "No valid SRT/VTT timestamps found"
+            return 0
+        }
+        return commitCaptionSegments(parsed, cfg, "SRT/VTT").size
+    }
+
+    fun alignTranscriptAsCaptions(transcript: String) {
+        val cfg = _captionSettings.value
+        val layer = _activeProject.value?.layers?.find { it.id == _selectedLayerId.value }
+        val startMs = layer?.startMs ?: _playheadMs.value
+        val durMs = layer?.durationMs ?: 4000L
+        _captionBusy.value = true
+        _captionStatus.value = "Analyzing audio speech segments..."
+        viewModelScope.launch {
+            try {
+                val wav = if (layer != null && (layer.type == LayerType.VIDEO || layer.type == LayerType.AUDIO) && !layer.mediaUri.isNullOrBlank()) {
+                    WhisperCaptionEngine.extractWav16kMono(getApplication(), layer.mediaUri, durMs)
+                } else null
+                val segs = WhisperCaptionEngine.alignTranscriptToAudio(
+                    transcript = transcript,
+                    layerStartMs = startMs,
+                    layerDurationMs = durMs,
+                    wavBytes = wav,
+                    wordsPerCaption = cfg.wordsPerCaption
+                )
+                if (segs.isEmpty()) {
+                    _captionStatus.value = "Enter at least one word to create captions"
+                } else {
+                    commitCaptionSegments(segs, cfg, if (wav != null) "audio-synced" else "timed")
+                }
+            } finally {
+                _captionBusy.value = false
+            }
+        }
+    }
+
+    fun addDictatedCaption(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val startMs = _playheadMs.value
+        val durMs = (clean.split(Regex("\\s+")).size * 420L).coerceIn(1200L, 4500L)
+        commitCaptionSegments(
+            listOf(CaptionSegment(startMs = startMs, endMs = startMs + durMs, text = clean)),
+            _captionSettings.value,
+            "Live Mic"
+        )
+    }
+
+    fun styleAllCaptions(
+        settings: CaptionSettings = _captionSettings.value,
+        accentToneOverride: Long? = null,
+        addEffectType: EffectType? = null
+    ): Int {
+        var count = 0
+        mutateProject { p ->
+            val updated = p.layers.map { l ->
+                if (l.type != LayerType.TEXT || !l.name.startsWith("CC:", ignoreCase = true)) l
+                else {
+                    count++
+                    val txt = if (settings.uppercase) l.textContent.uppercase() else l.textContent
+                    val baseY = settings.positionY.coerceIn(-0.9f, 0.9f)
+                    val baseScale = settings.scale.coerceIn(0.35f, 2.4f)
+                    val kfs = WhisperCaptionEngine.buildPresetKeyframes(settings.animPreset, l.durationMs, baseY, baseScale)
+                    val fxList = if (addEffectType != null) {
+                        l.effects + AppliedEffect(type = addEffectType)
+                    } else if (settings.animPreset == CaptionAnimPreset.GLITCH_HIT && l.effects.isEmpty()) {
+                        listOf(
+                            AppliedEffect(type = EffectType.S_SHAKE, intensity = 0.28f, paramA = 0.65f, paramB = 0.2f),
+                            AppliedEffect(type = EffectType.S_GLITCH, intensity = 0.24f, paramA = 0.45f, paramB = 0.7f)
+                        )
+                    } else l.effects
+                    l.copy(
+                        name = "CC: ${txt.take(18)}",
+                        textContent = txt,
+                        positionY = baseY,
+                        scale = baseScale,
+                        accentTone = accentToneOverride ?: l.accentTone,
+                        keyframes = kfs,
+                        effects = fxList
+                    )
+                }
+            }
+            p.copy(layers = updated)
+        }
+        if (count > 0) {
+            _captionStatus.value = "Styled $count caption layers (${settings.animPreset.label})"
+            showToast("Updated $count captions")
+        }
+        return count
+    }
+
+    fun clearAllCaptions(): Int {
+        val current = _activeProject.value ?: return 0
+        val removedCount = current.layers.count { it.type == LayerType.TEXT && it.name.startsWith("CC:", ignoreCase = true) }
+        if (removedCount == 0) return 0
+        mutateProject { p ->
+            p.copy(layers = p.layers.filterNot { it.type == LayerType.TEXT && it.name.startsWith("CC:", ignoreCase = true) })
+        }
+        _selectedLayerId.value = _activeProject.value?.layers?.maxByOrNull { it.zIndex }?.id
+        _captionStatus.value = "Cleared $removedCount caption layers"
+        showToast("Cleared captions")
+        return removedCount
+    }
+
     // ---- Node Workspace ----
 
     fun addNode(type: NodeType) {
@@ -873,7 +1123,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    // ---- Export ----
+    // ---- Export (Async Job Engine + Background Foreground Service WakeLock) ----
 
     fun updateExportConfig(transform: (ExportConfig) -> ExportConfig) {
         _exportConfig.update(transform)
@@ -884,28 +1134,87 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun startExport() {
-        val project = _activeProject.value ?: return
         val cfg = _exportConfig.value
+        startExportJobAsync(cfg)
+    }
+
+    private fun startExportJobAsync(cfg: ExportConfig): ExportJobRecord? {
+        val snapshot = _activeProject.value ?: return null
         stopPlayback()
-        _exportState.value = ExportState.Rendering(0f, 0, ((project.durationMs / 1000.0) * cfg.fps).toInt().coerceAtLeast(1), "Initializing encoder...")
-        viewModelScope.launch {
-            val result = VideoExportEngine.exportToMp4(getApplication(), project, cfg) { progress ->
+        val app = getApplication<Application>()
+        val (w, h) = VideoExportEngine.computeExactDimensions(snapshot, cfg)
+        val fps = cfg.fps.coerceIn(24, 60)
+        val totalDurationMs = (snapshot.durationMs * cfg.loopCount.coerceIn(1, 5)).coerceAtLeast(100L)
+        val totalFrames = kotlin.math.round((totalDurationMs.toDouble() / 1000.0) * fps).toInt().coerceAtLeast(1)
+        val jobId = "exp_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+
+        val record = ExportJobRecord(
+            jobId = jobId,
+            projectId = snapshot.id,
+            projectTitle = snapshot.title,
+            status = ExportJobStatus.QUEUED,
+            progress = 0f,
+            framesRendered = 0,
+            totalFrames = totalFrames,
+            width = w,
+            height = h,
+            fps = fps,
+            bitrateMbps = cfg.bitrateMbps
+        )
+        ExportJobManager.register(app, record)
+        _exportState.value = ExportState.Rendering(0f, 0, totalFrames, "Queued ${w}×${h} @ ${fps}fps CFR...")
+
+        // Keep foreground service + PARTIAL_WAKE_LOCK alive while exporting
+        GrainCutMcpService.startOrUpdate(
+            context = app,
+            status = "Exporting ${w}×${h} @ ${fps}fps (${snapshot.title})",
+            exportActive = true
+        )
+
+        serviceScope.launch {
+            val result = VideoExportEngine.exportToMp4(
+                context = app,
+                project = snapshot,
+                config = cfg,
+                jobId = jobId,
+                isCancelled = { ExportJobManager.isCancelled(jobId) }
+            ) { progress ->
                 _exportState.value = progress
             }
             _exportState.value = result
+            val stillExporting = ExportJobManager.hasActiveJob(app)
+            if (_mcpState.value.running || stillExporting) {
+                val msg = if (stillExporting) "Export in progress" else "MCP listening on ${if (_mcpState.value.bindAllInterfaces) "0.0.0.0" else "127.0.0.1"}:${_mcpState.value.port}"
+                GrainCutMcpService.startOrUpdate(app, msg, exportActive = stillExporting)
+            } else {
+                GrainCutMcpService.stop(app)
+            }
         }
+        return record
     }
 
     // ---- Local MCP Server (User-connected external AI agents) ----
 
     fun toggleMcpServer() {
+        val app = getApplication<Application>()
         val s = _mcpState.value
         if (s.running) {
             mcpServer.stop()
             _mcpState.update { it.copy(running = false, activeConnections = 0) }
+            if (!ExportJobManager.hasActiveJob(app)) {
+                GrainCutMcpService.stop(app)
+            }
         } else {
             mcpServer.start(s.port, s.bindAllInterfaces, s.authRequired, s.bearerToken)
-            _mcpState.update { it.copy(running = true, lastError = null) }
+            val ok = mcpServer.isRunning()
+            _mcpState.update { it.copy(running = ok, lastError = if (ok) null else it.lastError) }
+            if (ok) {
+                GrainCutMcpService.startOrUpdate(
+                    app,
+                    "MCP listening on ${if (s.bindAllInterfaces) "0.0.0.0" else "127.0.0.1"}:${s.port}/mcp",
+                    exportActive = ExportJobManager.hasActiveJob(app)
+                )
+            }
         }
     }
 
@@ -947,29 +1256,89 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 put("intensity", fx.intensity.toDouble())
                 put("paramA", fx.paramA.toDouble())
                 put("paramB", fx.paramB.toDouble())
+                put("paramC", fx.paramC.toDouble())
+                put("paramD", fx.paramD.toDouble())
+                put("colorA", ColorUtil.formatHex(fx.colorAArgb))
+                put("colorB", ColorUtil.formatHex(fx.colorBArgb))
+                put("blendMode", fx.blendMode.name)
+                put("seed", fx.seed)
+                put("keyframeCount", fx.keyframes.size)
             })
         }
     }
 
+    private fun encodeCaptionsResource(project: VideoProject): JSONObject = JSONObject().apply {
+        val caps = project.layers
+            .filter { it.type == LayerType.TEXT && it.name.startsWith("CC:", ignoreCase = true) }
+            .sortedBy { it.startMs }
+        put("count", caps.size)
+        put("captions", JSONArray().apply {
+            caps.forEach { l ->
+                put(JSONObject().apply {
+                    put("layerId", l.id)
+                    put("name", l.name)
+                    put("text", l.textContent)
+                    put("startMs", l.startMs)
+                    put("endMs", l.startMs + l.durationMs)
+                    put("durationMs", l.durationMs)
+                    put("positionX", l.positionX.toDouble())
+                    put("positionY", l.positionY.toDouble())
+                    put("scale", l.scale.toDouble())
+                    put("rotationDeg", l.rotationDeg.toDouble())
+                    put("opacity", l.opacity.toDouble())
+                    put("keyframeCount", l.keyframes.size)
+                    put("effects", encodeEffectsArray(l.effects))
+                })
+            }
+        })
+    }
+
     private fun readMcpResource(uri: String): JSONObject {
-        if (uri == "graincut://effects/catalog") {
-            return JSONObject().put("effects", JSONArray().apply {
+        val app = getApplication<Application>()
+        when (uri) {
+            "graincut://effects/catalog" -> return JSONObject().put("effects", JSONArray().apply {
                 EffectType.entries.forEach { t ->
                     put(JSONObject().apply {
                         put("type", t.name)
                         put("label", t.label)
                         put("category", t.category.name)
+                        put("description", t.description)
                         put("intensityLabel", t.intensityLabel)
                         put("paramALabel", t.paramALabel)
                         put("paramBLabel", t.paramBLabel)
+                        put("paramCLabel", t.paramCLabel)
+                        put("paramDLabel", t.paramDLabel)
                         put("defaults", JSONObject().apply {
                             put("intensity", t.defaultIntensity.toDouble())
                             put("paramA", t.defaultParamA.toDouble())
                             put("paramB", t.defaultParamB.toDouble())
+                            put("paramC", t.defaultParamC.toDouble())
+                            put("paramD", t.defaultParamD.toDouble())
+                            put("colorA", ColorUtil.formatHex(t.defaultColorAArgb))
+                            put("colorB", ColorUtil.formatHex(t.defaultColorBArgb))
                         })
                     })
                 }
             })
+            "graincut://export/jobs" -> return JSONObject().apply {
+                val list = ExportJobManager.list(app)
+                put("count", list.size)
+                put("latest", list.firstOrNull()?.let(ExportJobManager::toJson) ?: JSONObject.NULL)
+                put("jobs", JSONArray().apply { list.forEach { put(ExportJobManager.toJson(it)) } })
+            }
+            "graincut://presets/effects" -> return JSONObject().apply {
+                put("presets", JSONArray().apply {
+                    EffectPresets.all.forEach { p ->
+                        put(JSONObject().apply {
+                            put("id", p.id)
+                            put("label", p.label)
+                            put("description", p.description)
+                            put("effects", encodeEffectsArray(p.effects))
+                        })
+                    }
+                })
+                put("examples", McpSchemas.buildExamplesDoc())
+            }
         }
         val project = _activeProject.value ?: return JSONObject().put("error", "No project open")
         return when (uri) {
@@ -986,8 +1355,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 })
             }
+            "graincut://captions/list" -> encodeCaptionsResource(project)
             "graincut://timeline/keyframes" -> JSONObject().apply {
                 put("playheadMs", _playheadMs.value)
+                put("backgroundColorKeyframes", ProjectJsonCodec.encodeColorKeyframes(project.backgroundColorKeyframes))
+                put("gradeKeyframes", ProjectJsonCodec.encodeGradeKeyframes(project.gradeKeyframes))
                 put("layers", JSONArray().apply {
                     project.layers.forEach { l ->
                         put(JSONObject().apply {
@@ -1005,14 +1377,25 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                     })
                                 }
                             })
+                            put("colorKeyframes", ProjectJsonCodec.encodeColorKeyframes(l.colorKeyframes))
                         })
                     }
                 })
             }
             "graincut://nodes/graph" -> JSONObject().apply {
+                put("executionOrder", JSONArray(FrameRenderer.resolveActiveNodeChain(project).map { it.id }))
                 put("nodes", JSONArray().apply {
                     project.nodes.forEach { n ->
-                        put(JSONObject().put("id", n.id).put("type", n.type.name).put("title", n.title).put("paramValue", n.paramValue.toDouble()).put("bypassed", n.bypassed))
+                        put(JSONObject().apply {
+                            put("id", n.id)
+                            put("type", n.type.name)
+                            put("title", n.title)
+                            put("paramValue", n.paramValue.toDouble())
+                            put("paramLabel", n.type.defaultParamLabel)
+                            put("paramDescription", n.type.paramDescription)
+                            put("defaultParam", n.type.defaultParam.toDouble())
+                            put("bypassed", n.bypassed)
+                        })
                     }
                 })
                 put("connections", JSONArray().apply {
@@ -1023,76 +1406,178 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun err(message: String): JSONObject = JSONObject().put("isError", true).put("message", message)
+
+    private inline fun <reified T : Enum<T>> parseStrictEnum(args: JSONObject, key: String): Pair<T?, String?> {
+        if (!args.has(key)) return null to null
+        val raw = args.optString(key).trim()
+        val parsed = runCatching { enumValueOf<T>(raw.uppercase()) }.getOrNull()
+            ?: return null to "Invalid $key '$raw'. Allowed: ${enumValues<T>().joinToString(", ") { it.name }}"
+        return parsed to null
+    }
+
+    private fun parseStrictRange(args: JSONObject, key: String, min: Double, max: Double): Pair<Float?, String?> {
+        if (!args.has(key)) return null to null
+        val v = args.optDouble(key, Double.NaN)
+        if (v.isNaN() || v < min || v > max) {
+            return null to "Invalid $key value '${args.opt(key)}'. Must be a number between $min and $max."
+        }
+        return v.toFloat() to null
+    }
+
     private suspend fun executeMcpToolCall(toolName: String, args: JSONObject): JSONObject {
+        val app = getApplication<Application>()
+        // Project-independent & export status tools
         when (toolName) {
             "list_projects" -> {
                 pulseMcpCursor(0.50f, 0.42f, "MCP · list_projects", "${projects.value.size} saved")
                 return JSONObject().apply {
                     put("projects", JSONArray().apply {
                         projects.value.forEach { p ->
-                            put(JSONObject().put("id", p.id).put("title", p.title).put("fps", p.fps).put("durationMs", p.durationMs))
+                            put(JSONObject().apply {
+                                put("id", p.id)
+                                put("title", p.title)
+                                put("aspectRatio", p.aspectRatio.name)
+                                put("fps", p.fps)
+                                put("durationMs", p.durationMs)
+                                put("version", p.version)
+                                put("locked", p.locked)
+                            })
                         }
                     })
                 }
             }
             "create_project" -> {
                 val title = args.optString("title", "MCP Cut").ifBlank { "MCP Cut" }
-                val aspect = runCatching { AspectRatioPreset.valueOf(args.optString("aspectRatio", "LANDSCAPE_16_9").uppercase()) }
-                    .getOrDefault(AspectRatioPreset.LANDSCAPE_16_9)
-                val fps = args.optInt("fps", 60).coerceIn(24, 60)
+                val (aspectParsed, aspectErr) = parseStrictEnum<AspectRatioPreset>(args, "aspectRatio")
+                if (aspectErr != null) return err(aspectErr)
+                val aspect = aspectParsed ?: AspectRatioPreset.LANDSCAPE_16_9
+                val fps = if (args.has("fps")) {
+                    val f = args.optInt("fps", -1)
+                    if (f !in 24..60) return err("fps must be an integer between 24 and 60")
+                    f
+                } else 60
+                val durMs = if (args.has("durationMs")) {
+                    val d = args.optLong("durationMs", -1L)
+                    if (d < 100L) return err("durationMs must be >= 100")
+                    d
+                } else 6000L
                 pulseMcpCursor(0.76f, 0.86f, "MCP · create_project", "$title · ${fps}fps")
                 createNewProject(title, aspect, fps)
-                return JSONObject().put("ok", true).put("title", title).put("fps", fps).put("projectId", _activeProject.value?.id)
+                if (durMs != 6000L) mutateProject(immediateSave = true) { it.copy(durationMs = durMs) }
+                persistProjectNow()
+                val created = _activeProject.value
+                return JSONObject().put("ok", true).put("title", title).put("aspectRatio", aspect.name).put("fps", fps).put("durationMs", durMs).put("projectId", created?.id)
+            }
+            "load_project" -> {
+                val id = args.optString("projectId").trim()
+                val target = projects.value.find { it.id == id } ?: return err("Project not found: $id")
+                openProject(target)
+                return JSONObject().put("ok", true).put("projectId", target.id).put("title", target.title).put("version", target.version)
+            }
+            "duplicate_project" -> {
+                val id = args.optString("projectId").trim()
+                val source = if (id.isNotBlank()) projects.value.find { it.id == id } else _activeProject.value
+                if (source == null) return err("Project not found to duplicate")
+                val copyTitle = args.optString("title").trim().ifBlank { "${source.title} Copy" }
+                val copy = source.copy(id = UUID.randomUUID().toString(), title = copyTitle, version = 1L, updatedAtMs = System.currentTimeMillis())
+                repo.save(copy)
+                return JSONObject().put("ok", true).put("projectId", copy.id).put("title", copy.title)
+            }
+            "delete_project" -> {
+                val id = args.optString("projectId").trim()
+                if (id.isBlank()) return err("projectId is required")
+                repo.delete(id)
+                if (_activeProject.value?.id == id) _activeProject.value = null
+                return JSONObject().put("ok", true).put("deletedProjectId", id)
             }
             "list_available_effects" -> {
                 pulseMcpCursor(0.24f, 0.88f, "MCP · effects_catalog", "${EffectType.entries.size} effects")
                 return readMcpResource("graincut://effects/catalog")
             }
+            "get_export_status" -> {
+                val jobId = args.optString("jobId").trim()
+                if (jobId.isBlank()) return err("jobId is required")
+                val rec = ExportJobManager.get(app, jobId) ?: return err("Export job not found: $jobId")
+                return ExportJobManager.toJson(rec).put("ok", true)
+            }
+            "cancel_export" -> {
+                val jobId = args.optString("jobId").trim()
+                if (jobId.isBlank()) return err("jobId is required")
+                val cancelled = ExportJobManager.requestCancel(app, jobId)
+                return if (cancelled) JSONObject().put("ok", true).put("jobId", jobId).put("state", "cancelled")
+                else err("Export job not found or not cancellable: $jobId")
+            }
+            "list_exports" -> return readMcpResource("graincut://export/jobs").put("ok", true)
+            "get_latest_export" -> {
+                val latest = ExportJobManager.latest(app) ?: return JSONObject().put("ok", true).put("job", JSONObject.NULL)
+                return ExportJobManager.toJson(latest).put("ok", true)
+            }
         }
 
-        val project = _activeProject.value
-            ?: run {
-                pulseMcpCursor(0.50f, 0.50f, "MCP · $toolName", "No active project")
-                return JSONObject().put("isError", true).put("message", "Open or create a project first (call create_project).")
-            }
+        val project = _activeProject.value ?: run {
+            pulseMcpCursor(0.50f, 0.50f, "MCP · $toolName", "No active project")
+            return err("Open or create a project first (call create_project).")
+        }
 
-        return when (toolName) {
+        val mutatingTools = setOf(
+            "rename_project", "set_project_settings", "add_shape_layer", "add_text_layer",
+            "update_text_content", "update_text_style", "update_layer_transform", "update_layer_timing",
+            "update_layer_shape", "update_layer_style", "split_layer", "duplicate_layer", "delete_layer",
+            "add_effect", "update_effect", "remove_effect", "clear_effects", "set_effect_order",
+            "apply_effect_preset", "add_keyframe", "remove_keyframe", "set_speed_curve",
+            "set_color_keyframe", "remove_color_keyframe", "set_effect_keyframe", "set_grade_keyframe",
+            "set_palette_animation", "set_color_grade", "reset_color_grade", "set_gradient",
+            "add_effect_node", "update_node", "delete_node", "connect_nodes", "clear_captions",
+            "create_captions_batch", "import_captions_srt", "style_all_captions"
+        )
+        if (project.locked && toolName in mutatingTools) {
+            return err("Project '${project.title}' is locked. Call set_project_lock({locked:false}) first.")
+        }
+
+        val response = when (toolName) {
+            "set_project_lock" -> {
+                if (!args.has("locked")) return err("locked boolean is required")
+                val lock = args.optBoolean("locked")
+                mutateProject(immediateSave = true) { it.copy(locked = lock) }
+                JSONObject().put("ok", true).put("locked", lock)
+            }
             "rename_project" -> {
                 val newTitle = args.optString("title").trim()
-                if (newTitle.isBlank()) {
-                    JSONObject().put("isError", true).put("message", "title is required")
-                } else {
+                if (newTitle.isBlank()) err("title is required") else {
                     pulseMcpCursor(0.28f, 0.08f, "MCP · rename_project", newTitle)
-                    renameActiveProject(newTitle)
+                    mutateProject(immediateSave = true) { it.copy(title = newTitle) }
                     JSONObject().put("ok", true).put("title", newTitle)
                 }
             }
             "set_project_settings" -> {
-                val nextAspect = if (args.has("aspectRatio")) {
-                    runCatching { AspectRatioPreset.valueOf(args.optString("aspectRatio").uppercase()) }.getOrNull()
+                val (aspectParsed, aspectErr) = parseStrictEnum<AspectRatioPreset>(args, "aspectRatio")
+                if (aspectErr != null) return err(aspectErr)
+                val nextFps = if (args.has("fps")) {
+                    val f = args.optInt("fps", -1)
+                    if (f !in 24..60) return err("fps must be 24..60")
+                    f
                 } else null
-                val nextFps = if (args.has("fps")) args.optInt("fps", project.fps).coerceIn(24, 60) else null
-                val nextDur = if (args.has("durationMs")) args.optLong("durationMs", project.durationMs).coerceAtLeast(100L) else null
-                pulseMcpCursor(0.32f, 0.08f, "MCP · project_settings", "${nextAspect?.label ?: project.aspectRatio.label} · ${nextFps ?: project.fps}fps")
-                mutateProject { p ->
-                    p.copy(
-                        aspectRatio = nextAspect ?: p.aspectRatio,
-                        fps = nextFps ?: p.fps,
-                        durationMs = nextDur ?: p.durationMs
-                    )
+                val nextDur = if (args.has("durationMs")) {
+                    val d = args.optLong("durationMs", -1L)
+                    if (d < 100L) return err("durationMs must be >= 100")
+                    d
+                } else null
+                pulseMcpCursor(0.32f, 0.08f, "MCP · project_settings", "${aspectParsed?.label ?: project.aspectRatio.label} · ${nextFps ?: project.fps}fps")
+                mutateProject(immediateSave = true) { p ->
+                    p.copy(aspectRatio = aspectParsed ?: p.aspectRatio, fps = nextFps ?: p.fps, durationMs = nextDur ?: p.durationMs)
                 }
                 val updated = _activeProject.value ?: project
-                JSONObject().put("ok", true)
-                    .put("aspectRatio", updated.aspectRatio.name)
-                    .put("fps", updated.fps)
-                    .put("durationMs", updated.durationMs)
+                JSONObject().put("ok", true).put("aspectRatio", updated.aspectRatio.name).put("fps", updated.fps).put("durationMs", updated.durationMs).put("version", updated.version)
             }
             "get_timeline_state" -> {
                 val effectCount = project.effects.size + project.layers.sumOf { it.effects.size }
-                pulseMcpCursor(0.52f, 0.62f, "MCP · get_timeline_state", "${project.layers.size} layers · $effectCount FX · ${project.layers.sumOf { it.keyframes.size }}◆")
+                pulseMcpCursor(0.52f, 0.62f, "MCP · get_timeline_state", "${project.layers.size} layers · $effectCount FX")
                 JSONObject().apply {
                     put("projectId", project.id)
                     put("title", project.title)
+                    put("version", project.version)
+                    put("locked", project.locked)
                     put("aspectRatio", project.aspectRatio.name)
                     put("durationMs", project.durationMs)
                     put("fps", project.fps)
@@ -1100,64 +1585,41 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     put("selectedLayerId", _selectedLayerId.value ?: JSONObject.NULL)
                     put("layerCount", project.layers.size)
                     put("totalKeyframes", project.layers.sumOf { it.keyframes.size })
+                    put("totalColorKeyframes", project.backgroundColorKeyframes.size + project.layers.sumOf { it.colorKeyframes.size })
                     put("masterEffectCount", project.effects.size)
                     put("effectCount", effectCount)
                     put("nodeCount", project.nodes.size)
+                    put("colorGrade", ProjectJsonCodec.encodeColorGrade(project.colorGrade))
+                    put("backgroundGradient", ProjectJsonCodec.encodeGradient(project.backgroundGradient))
                 }
             }
             "list_layers" -> {
                 pulseMcpCursor(0.22f, 0.72f, "MCP · list_layers", "${project.layers.size} tracks")
-                JSONObject().apply {
-                    put("layers", JSONArray().apply {
-                        project.layers.forEach { l ->
-                            put(JSONObject().apply {
-                                put("id", l.id)
-                                put("name", l.name)
-                                put("type", l.type.name)
-                                put("startMs", l.startMs)
-                                put("durationMs", l.durationMs)
-                                put("zIndex", l.zIndex)
-                                put("visible", l.visible)
-                                put("locked", l.locked)
-                                put("blendMode", l.blendMode.name)
-                                put("textContent", l.textContent)
-                                put("positionX", l.positionX.toDouble())
-                                put("positionY", l.positionY.toDouble())
-                                put("scale", l.scale.toDouble())
-                                put("rotationDeg", l.rotationDeg.toDouble())
-                                put("opacity", l.opacity.toDouble())
-                                put("keyframeCount", l.keyframes.size)
-                                put("effects", encodeEffectsArray(l.effects))
-                            })
-                        }
-                    })
-                }
+                ProjectJsonCodec.toJson(project).let { JSONObject().put("layers", it.getJSONArray("layers")) }
             }
             "select_layer" -> {
                 val targetId = args.optString("layerId")
-                val found = project.layers.find { it.id == targetId }
-                if (found == null) {
-                    JSONObject().put("isError", true).put("message", "Layer not found: $targetId")
-                } else {
-                    pulseMcpCursor(0.22f, 0.72f, "MCP · select_layer", found.name)
-                    selectLayer(targetId)
-                    JSONObject().put("ok", true).put("layerId", targetId).put("name", found.name)
-                }
+                val found = project.layers.find { it.id == targetId } ?: return err("Layer not found: $targetId")
+                pulseMcpCursor(0.22f, 0.72f, "MCP · select_layer", found.name)
+                selectLayer(targetId)
+                JSONObject().put("ok", true).put("layerId", targetId).put("name", found.name)
             }
             "add_shape_layer" -> {
-                val shapeType = runCatching { ShapeType.valueOf(args.optString("shapeType", "STAR").uppercase()) }.getOrDefault(ShapeType.STAR)
+                val (shapeParsed, shapeErr) = parseStrictEnum<ShapeType>(args, "shapeType")
+                if (shapeErr != null) return err(shapeErr)
+                val shapeType = shapeParsed ?: ShapeType.STAR
+                val (cornerR, cErr) = parseStrictRange(args, "cornerRadius", 0.0, 1.0)
+                if (cErr != null) return err(cErr)
                 val name = args.optString("name", "").ifBlank { null }
-                pulseMcpCursor(0.50f, 0.28f, "MCP · + ${shapeType.label}", name ?: "New shape layer")
+                pulseMcpCursor(0.50f, 0.28f, "MCP · + ${shapeType.label}", name ?: "New shape")
                 addShapeLayer(shapeType, name)
                 val newId = _selectedLayerId.value
-                if (newId != null && (args.has("cornerRadius") || args.has("sides"))) {
+                if (newId != null && (cornerR != null || args.has("sides"))) {
                     updateLayer(newId, recordHistory = false) { l ->
-                        l.copy(
-                            shape = l.shape.copy(
-                                cornerRadius = if (args.has("cornerRadius")) args.optDouble("cornerRadius").toFloat().coerceIn(0f, 0.5f) else l.shape.cornerRadius,
-                                sides = if (args.has("sides")) args.optInt("sides", l.shape.sides).coerceIn(3, 12) else l.shape.sides
-                            )
-                        )
+                        l.copy(shape = l.shape.copy(
+                            cornerRadius = cornerR ?: l.shape.cornerRadius,
+                            sides = if (args.has("sides")) args.optInt("sides", l.shape.sides).coerceIn(3, 16) else l.shape.sides
+                        ))
                     }
                 }
                 JSONObject().put("ok", true).put("addedShape", shapeType.name).put("layerId", newId)
@@ -1175,18 +1637,46 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
             "update_text_content" -> {
                 val targetId = args.optString("layerId").ifBlank { _selectedLayerId.value ?: "" }
+                if (project.layers.none { it.id == targetId }) return err("Layer not found: $targetId")
                 val text = args.optString("text")
                 pulseMcpCursor(0.50f, 0.30f, "MCP · edit_text", text.take(18))
                 updateLayer(targetId) { l -> l.copy(textContent = text, name = text.take(16).ifBlank { l.name }) }
                 JSONObject().put("ok", true).put("layerId", targetId).put("text", text)
             }
+            "update_text_style" -> {
+                val targetId = args.optString("layerId").ifBlank { _selectedLayerId.value ?: "" }
+                if (project.layers.none { it.id == targetId }) return err("Layer not found: $targetId")
+                val (alignParsed, alignErr) = parseStrictEnum<TextAlignOption>(args, "alignment")
+                if (alignErr != null) return err(alignErr)
+                val colorVal = if (args.has("color")) ColorUtil.parseColorArgb(args.get("color")) ?: return err("Invalid color value") else null
+                val outColorVal = if (args.has("outlineColor")) ColorUtil.parseColorArgb(args.get("outlineColor")) ?: return err("Invalid outlineColor value") else null
+                pulseMcpCursor(0.50f, 0.30f, "MCP · text_style", "Typography updated")
+                updateLayer(targetId) { l ->
+                    val ts = l.textStyle
+                    l.copy(
+                        accentTone = colorVal ?: l.accentTone,
+                        textStyle = ts.copy(
+                            fontFamily = if (args.has("fontFamily")) args.optString("fontFamily", ts.fontFamily) else ts.fontFamily,
+                            sizeScale = if (args.has("sizeScale")) args.optDouble("sizeScale").toFloat().coerceIn(0.3f, 3.0f) else ts.sizeScale,
+                            colorArgb = colorVal ?: ts.colorArgb,
+                            letterSpacing = if (args.has("letterSpacing")) args.optDouble("letterSpacing").toFloat().coerceIn(-0.1f, 1.0f) else ts.letterSpacing,
+                            alignment = alignParsed ?: ts.alignment,
+                            bold = if (args.has("bold")) args.optBoolean("bold", ts.bold) else ts.bold,
+                            italic = if (args.has("italic")) args.optBoolean("italic", ts.italic) else ts.italic,
+                            outlineWidth = if (args.has("outlineWidth")) args.optDouble("outlineWidth").toFloat().coerceIn(0f, 16f) else ts.outlineWidth,
+                            outlineColorArgb = outColorVal ?: ts.outlineColorArgb,
+                            useGradient = if (args.has("useGradient")) args.optBoolean("useGradient", ts.useGradient) else ts.useGradient
+                        )
+                    )
+                }
+                JSONObject().put("ok", true).put("layerId", targetId)
+            }
             "update_layer_transform" -> {
                 val targetId = args.optString("layerId").ifBlank { _selectedLayerId.value ?: "" }
+                if (project.layers.none { it.id == targetId }) return err("Layer not found: $targetId")
                 val px = if (args.has("positionX")) args.optDouble("positionX").toFloat().coerceIn(-1.2f, 1.2f) else null
                 val py = if (args.has("positionY")) args.optDouble("positionY").toFloat().coerceIn(-1.2f, 1.2f) else null
-                val cursorX = 0.50f + (px ?: 0f) * 0.28f
-                val cursorY = 0.28f + (py ?: 0f) * 0.14f
-                pulseMcpCursor(cursorX, cursorY, "MCP · transform", "Live layer edit")
+                pulseMcpCursor(0.50f + (px ?: 0f) * 0.28f, 0.28f + (py ?: 0f) * 0.14f, "MCP · transform", "Live layer edit")
                 updateLayer(targetId) { l ->
                     l.copy(
                         positionX = px ?: l.positionX,
@@ -1200,163 +1690,219 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
             "update_layer_timing" -> {
                 val targetId = args.optString("layerId").ifBlank { _selectedLayerId.value ?: "" }
-                val exists = project.layers.any { it.id == targetId }
-                if (!exists) {
-                    JSONObject().put("isError", true).put("message", "Layer not found: $targetId")
-                } else {
-                    pulseMcpCursor(0.54f, 0.72f, "MCP · layer_timing", "Trim / stack update")
-                    mutateProject { p ->
-                        val updatedLayers = p.layers.map { l ->
-                            if (l.id != targetId) l else {
-                                val nextBlend = if (args.has("blendMode")) {
-                                    runCatching { LayerBlendMode.valueOf(args.optString("blendMode").uppercase()) }.getOrDefault(l.blendMode)
-                                } else l.blendMode
-                                l.copy(
-                                    startMs = if (args.has("startMs")) args.optLong("startMs", l.startMs).coerceAtLeast(0L) else l.startMs,
-                                    durationMs = if (args.has("durationMs")) args.optLong("durationMs", l.durationMs).coerceAtLeast(100L) else l.durationMs,
-                                    blendMode = nextBlend,
-                                    visible = if (args.has("visible")) args.optBoolean("visible", l.visible) else l.visible,
-                                    locked = if (args.has("locked")) args.optBoolean("locked", l.locked) else l.locked,
-                                    zIndex = if (args.has("zIndex")) args.optInt("zIndex", l.zIndex) else l.zIndex
-                                )
-                            }
-                        }
-                        val maxEnd = updatedLayers.maxOfOrNull { it.startMs + it.durationMs } ?: p.durationMs
-                        p.copy(durationMs = maxOf(p.durationMs, maxEnd), layers = updatedLayers)
+                if (project.layers.none { it.id == targetId }) return err("Layer not found: $targetId")
+                val (blendParsed, blendErr) = parseStrictEnum<LayerBlendMode>(args, "blendMode")
+                if (blendErr != null) return err(blendErr)
+                pulseMcpCursor(0.54f, 0.72f, "MCP · layer_timing", "Trim / stack")
+                mutateProject(immediateSave = true) { p ->
+                    val updatedLayers = p.layers.map { l ->
+                        if (l.id != targetId) l else l.copy(
+                            startMs = if (args.has("startMs")) args.optLong("startMs", l.startMs).coerceAtLeast(0L) else l.startMs,
+                            durationMs = if (args.has("durationMs")) args.optLong("durationMs", l.durationMs).coerceAtLeast(100L) else l.durationMs,
+                            blendMode = blendParsed ?: l.blendMode,
+                            visible = if (args.has("visible")) args.optBoolean("visible", l.visible) else l.visible,
+                            locked = if (args.has("locked")) args.optBoolean("locked", l.locked) else l.locked,
+                            zIndex = if (args.has("zIndex")) args.optInt("zIndex", l.zIndex) else l.zIndex
+                        )
                     }
-                    JSONObject().put("ok", true).put("layerId", targetId)
+                    val maxEnd = updatedLayers.maxOfOrNull { it.startMs + it.durationMs } ?: p.durationMs
+                    p.copy(durationMs = maxOf(p.durationMs, maxEnd), layers = updatedLayers)
                 }
+                JSONObject().put("ok", true).put("layerId", targetId)
             }
             "update_layer_shape" -> {
                 val targetId = args.optString("layerId").ifBlank { _selectedLayerId.value ?: "" }
-                val exists = project.layers.any { it.id == targetId }
-                if (!exists) {
-                    JSONObject().put("isError", true).put("message", "Layer not found: $targetId")
-                } else {
-                    pulseMcpCursor(0.50f, 0.30f, "MCP · layer_shape", "Geometry updated")
-                    updateLayer(targetId) { l ->
-                        val s = l.shape
-                        l.copy(
-                            shape = s.copy(
-                                widthRatio = if (args.has("widthRatio")) args.optDouble("widthRatio").toFloat().coerceIn(0.05f, 1.8f) else s.widthRatio,
-                                heightRatio = if (args.has("heightRatio")) args.optDouble("heightRatio").toFloat().coerceIn(0.05f, 1.8f) else s.heightRatio,
-                                cornerRadius = if (args.has("cornerRadius")) args.optDouble("cornerRadius").toFloat().coerceIn(0f, 0.5f) else s.cornerRadius,
-                                strokeWidth = if (args.has("strokeWidth")) args.optDouble("strokeWidth").toFloat().coerceIn(0f, 36f) else s.strokeWidth,
-                                sides = if (args.has("sides")) args.optInt("sides", s.sides).coerceIn(3, 12) else s.sides,
-                                innerRadius = if (args.has("innerRadius")) args.optDouble("innerRadius").toFloat().coerceIn(0.15f, 0.85f) else s.innerRadius,
-                                filled = if (args.has("filled")) args.optBoolean("filled", s.filled) else s.filled,
-                                dashEnabled = if (args.has("dashEnabled")) args.optBoolean("dashEnabled", s.dashEnabled) else s.dashEnabled,
-                                shadowBlur = if (args.has("shadowBlur")) args.optDouble("shadowBlur").toFloat().coerceIn(0f, 40f) else s.shadowBlur
-                            )
-                        )
-                    }
-                    JSONObject().put("ok", true).put("layerId", targetId)
+                if (project.layers.none { it.id == targetId }) return err("Layer not found: $targetId")
+                val strokeCol = if (args.has("strokeColor")) ColorUtil.parseColorArgb(args.get("strokeColor")) ?: return err("Invalid strokeColor") else null
+                val shadowCol = if (args.has("shadowColor")) ColorUtil.parseColorArgb(args.get("shadowColor")) ?: return err("Invalid shadowColor") else null
+                pulseMcpCursor(0.50f, 0.30f, "MCP · layer_shape", "Geometry updated")
+                updateLayer(targetId) { l ->
+                    val s = l.shape
+                    l.copy(shape = s.copy(
+                        widthRatio = if (args.has("widthRatio")) args.optDouble("widthRatio").toFloat().coerceIn(0.05f, 2.0f) else s.widthRatio,
+                        heightRatio = if (args.has("heightRatio")) args.optDouble("heightRatio").toFloat().coerceIn(0.05f, 2.0f) else s.heightRatio,
+                        cornerRadius = if (args.has("cornerRadius")) args.optDouble("cornerRadius").toFloat().coerceIn(0f, 1f) else s.cornerRadius,
+                        strokeWidth = if (args.has("strokeWidth")) args.optDouble("strokeWidth").toFloat().coerceIn(0f, 36f) else s.strokeWidth,
+                        strokeColorArgb = strokeCol ?: s.strokeColorArgb,
+                        sides = if (args.has("sides")) args.optInt("sides", s.sides).coerceIn(3, 16) else s.sides,
+                        innerRadius = if (args.has("innerRadius")) args.optDouble("innerRadius").toFloat().coerceIn(0.15f, 0.9f) else s.innerRadius,
+                        filled = if (args.has("filled")) args.optBoolean("filled", s.filled) else s.filled,
+                        dashEnabled = if (args.has("dashEnabled")) args.optBoolean("dashEnabled", s.dashEnabled) else s.dashEnabled,
+                        dashLength = if (args.has("dashLength")) args.optDouble("dashLength").toFloat().coerceIn(2f, 120f) else s.dashLength,
+                        dashGap = if (args.has("dashGap")) args.optDouble("dashGap").toFloat().coerceIn(2f, 120f) else s.dashGap,
+                        shadowBlur = if (args.has("shadowBlur")) args.optDouble("shadowBlur").toFloat().coerceIn(0f, 48f) else s.shadowBlur,
+                        shadowColorArgb = shadowCol ?: s.shadowColorArgb
+                    ))
                 }
+                JSONObject().put("ok", true).put("layerId", targetId)
+            }
+            "update_layer_style" -> {
+                val targetId = args.optString("layerId").ifBlank { _selectedLayerId.value ?: "" }
+                if (project.layers.none { it.id == targetId }) return err("Layer not found: $targetId")
+                val fillCol = if (args.has("fillColor")) ColorUtil.parseColorArgb(args.get("fillColor")) ?: return err("Invalid fillColor") else null
+                val strokeCol = if (args.has("strokeColor")) ColorUtil.parseColorArgb(args.get("strokeColor")) ?: return err("Invalid strokeColor") else null
+                val shadowCol = if (args.has("shadowColor")) ColorUtil.parseColorArgb(args.get("shadowColor")) ?: return err("Invalid shadowColor") else null
+                val accentCol = if (args.has("accentColor")) ColorUtil.parseColorArgb(args.get("accentColor")) ?: return err("Invalid accentColor") else null
+                val (blendParsed, blendErr) = parseStrictEnum<LayerBlendMode>(args, "blendMode")
+                if (blendErr != null) return err(blendErr)
+                pulseMcpCursor(0.50f, 0.30f, "MCP · layer_style", "Colors/stroke updated")
+                updateLayer(targetId) { l ->
+                    l.copy(
+                        blendMode = blendParsed ?: l.blendMode,
+                        accentTone = accentCol ?: l.accentTone,
+                        gradient = if (fillCol != null) l.gradient.copy(
+                            mode = GradientMode.SOLID,
+                            stops = listOf(GradientStop(0f, fillCol), GradientStop(1f, fillCol))
+                        ) else l.gradient,
+                        shape = l.shape.copy(
+                            strokeColorArgb = strokeCol ?: l.shape.strokeColorArgb,
+                            strokeWidth = if (args.has("strokeWidth")) args.optDouble("strokeWidth").toFloat().coerceIn(0f, 36f) else l.shape.strokeWidth,
+                            dashEnabled = if (args.has("dashEnabled")) args.optBoolean("dashEnabled", l.shape.dashEnabled) else l.shape.dashEnabled,
+                            dashLength = if (args.has("dashLength")) args.optDouble("dashLength").toFloat().coerceIn(2f, 120f) else l.shape.dashLength,
+                            dashGap = if (args.has("dashGap")) args.optDouble("dashGap").toFloat().coerceIn(2f, 120f) else l.shape.dashGap,
+                            innerRadius = if (args.has("innerRadius")) args.optDouble("innerRadius").toFloat().coerceIn(0.15f, 0.9f) else l.shape.innerRadius,
+                            shadowColorArgb = shadowCol ?: l.shape.shadowColorArgb,
+                            shadowBlur = if (args.has("shadowBlur")) args.optDouble("shadowBlur").toFloat().coerceIn(0f, 48f) else l.shape.shadowBlur
+                        )
+                    )
+                }
+                JSONObject().put("ok", true).put("layerId", targetId)
             }
             "split_layer" -> {
                 val targetId = args.optString("layerId").ifBlank { _selectedLayerId.value ?: "" }
-                if (targetId.isBlank() || project.layers.none { it.id == targetId }) {
-                    JSONObject().put("isError", true).put("message", "Layer not found: $targetId")
-                } else {
-                    _selectedLayerId.value = targetId
-                    pulseMcpCursor(0.56f, 0.72f, "MCP · split_layer", KeyframeEngine.formatTimecode(_playheadMs.value, project.fps))
-                    splitSelectedLayerAtPlayhead()
-                    JSONObject().put("ok", true).put("selectedLayerId", _selectedLayerId.value)
-                }
+                if (targetId.isBlank() || project.layers.none { it.id == targetId }) return err("Layer not found: $targetId")
+                _selectedLayerId.value = targetId
+                pulseMcpCursor(0.56f, 0.72f, "MCP · split_layer", KeyframeEngine.formatTimecode(_playheadMs.value, project.fps))
+                splitSelectedLayerAtPlayhead()
+                JSONObject().put("ok", true).put("selectedLayerId", _selectedLayerId.value)
             }
             "duplicate_layer" -> {
                 val targetId = args.optString("layerId").ifBlank { _selectedLayerId.value ?: "" }
-                if (targetId.isBlank() || project.layers.none { it.id == targetId }) {
-                    JSONObject().put("isError", true).put("message", "Layer not found: $targetId")
-                } else {
-                    _selectedLayerId.value = targetId
-                    pulseMcpCursor(0.66f, 0.62f, "MCP · duplicate_layer", "Cloned layer")
-                    duplicateSelectedLayer()
-                    JSONObject().put("ok", true).put("newLayerId", _selectedLayerId.value)
-                }
+                if (targetId.isBlank() || project.layers.none { it.id == targetId }) return err("Layer not found: $targetId")
+                _selectedLayerId.value = targetId
+                pulseMcpCursor(0.66f, 0.62f, "MCP · duplicate_layer", "Cloned layer")
+                duplicateSelectedLayer()
+                JSONObject().put("ok", true).put("newLayerId", _selectedLayerId.value)
             }
             "delete_layer" -> {
                 val targetId = args.optString("layerId").ifBlank { _selectedLayerId.value ?: "" }
-                if (targetId.isBlank() || project.layers.none { it.id == targetId }) {
-                    JSONObject().put("isError", true).put("message", "Layer not found: $targetId")
-                } else {
-                    _selectedLayerId.value = targetId
-                    pulseMcpCursor(0.84f, 0.62f, "MCP · delete_layer", targetId.take(8))
-                    deleteSelectedLayer()
-                    JSONObject().put("ok", true).put("deletedLayerId", targetId)
-                }
+                if (targetId.isBlank() || project.layers.none { it.id == targetId }) return err("Layer not found: $targetId")
+                _selectedLayerId.value = targetId
+                pulseMcpCursor(0.84f, 0.62f, "MCP · delete_layer", targetId.take(8))
+                deleteSelectedLayer()
+                JSONObject().put("ok", true).put("deletedLayerId", targetId)
             }
-            // ---- 25 AE & Sapphire Effects Tools ----
+            // ---- Native Frame Inspection (ANY AI Agent can SEE frames!) ----
+            "render_frame" -> {
+                val timeMs = args.optLong("timeMs", _playheadMs.value).coerceAtLeast(0L)
+                val width = args.optInt("width", 640).coerceIn(64, 1920)
+                val includeB64 = args.optBoolean("includeBase64", true)
+                pulseMcpCursor(0.50f, 0.30f, "MCP · render_frame", "${timeMs}ms · ${width}px")
+                McpFrameRenderer.renderFrame(app, project, timeMs, width, includeB64, _bitmapCache.value)
+            }
+            "render_contact_sheet" -> {
+                val timesList = if (args.has("timesMs")) {
+                    val arr = args.optJSONArray("timesMs") ?: return err("timesMs must be an array of integers")
+                    (0 until arr.length()).map { arr.optLong(it, 0L).coerceAtLeast(0L) }
+                } else {
+                    val startMs = args.optLong("startMs", 0L).coerceAtLeast(0L)
+                    val endMs = args.optLong("endMs", project.durationMs).coerceAtLeast(startMs)
+                    val count = args.optInt("count", 6).coerceIn(1, 16)
+                    if (count == 1) listOf(startMs)
+                    else (0 until count).map { i -> startMs + ((endMs - startMs) * i) / (count - 1) }
+                }
+                val columns = args.optInt("columns", 3).coerceIn(1, 6)
+                val frameW = args.optInt("frameWidth", 320).coerceIn(160, 640)
+                val includeB64 = args.optBoolean("includeBase64", true)
+                pulseMcpCursor(0.50f, 0.30f, "MCP · contact_sheet", "${timesList.size} frames")
+                McpFrameRenderer.renderContactSheet(app, project, timesList, columns, frameW, includeB64, _bitmapCache.value)
+            }
+            // ---- 41 Effects + Presets + Reordering ----
             "list_applied_effects" -> {
                 val targetRaw = args.optString("target", "").trim()
                 pulseMcpCursor(0.26f, 0.88f, "MCP · applied_effects", targetRaw.ifBlank { "all" })
-                if (targetRaw.isBlank()) {
-                    readMcpResource("graincut://effects/applied")
-                } else if (targetRaw.equals("master", ignoreCase = true)) {
-                    JSONObject().put("target", "master").put("effects", encodeEffectsArray(project.effects))
-                } else {
-                    val layer = project.layers.find { it.id == targetRaw }
-                    if (layer == null) {
-                        JSONObject().put("isError", true).put("message", "Layer not found: $targetRaw")
-                    } else {
-                        JSONObject().put("target", layer.id).put("layerName", layer.name).put("effects", encodeEffectsArray(layer.effects))
-                    }
+                if (targetRaw.isBlank()) readMcpResource("graincut://effects/applied")
+                else if (targetRaw.equals("master", ignoreCase = true)) JSONObject().put("target", "master").put("effects", encodeEffectsArray(project.effects))
+                else {
+                    val layer = project.layers.find { it.id == targetRaw } ?: return err("Layer not found: $targetRaw")
+                    JSONObject().put("target", layer.id).put("layerName", layer.name).put("effects", encodeEffectsArray(layer.effects))
                 }
             }
             "add_effect" -> {
-                val typeStr = args.optString("effectType").uppercase().trim()
-                val type = runCatching { EffectType.valueOf(typeStr) }.getOrNull()
-                if (type == null) {
-                    JSONObject().put("isError", true).put("message", "Unknown effectType '$typeStr'. Call list_available_effects for all 25 IDs.")
+                val (typeParsed, typeErr) = parseStrictEnum<EffectType>(args, "effectType")
+                if (typeErr != null || typeParsed == null) return err(typeErr ?: "effectType is required")
+                val type = typeParsed
+                val targetRaw = args.optString("target", "master").trim()
+                val targetLayerId = if (targetRaw.isBlank() || targetRaw.equals("master", ignoreCase = true)) null else targetRaw
+                val (blendParsed, blendErr) = parseStrictEnum<LayerBlendMode>(args, "blendMode")
+                if (blendErr != null) return err(blendErr)
+                val colA = if (args.has("colorA")) ColorUtil.parseColorArgb(args.get("colorA")) ?: return err("Invalid colorA") else type.defaultColorAArgb
+                val colB = if (args.has("colorB")) ColorUtil.parseColorArgb(args.get("colorB")) ?: return err("Invalid colorB") else type.defaultColorBArgb
+                val effect = AppliedEffect(
+                    type = type,
+                    enabled = true,
+                    intensity = if (args.has("intensity")) args.optDouble("intensity").toFloat().coerceIn(0f, 1f) else type.defaultIntensity,
+                    paramA = if (args.has("paramA")) args.optDouble("paramA").toFloat().coerceIn(0f, 1f) else type.defaultParamA,
+                    paramB = if (args.has("paramB")) args.optDouble("paramB").toFloat().coerceIn(0f, 1f) else type.defaultParamB,
+                    paramC = if (args.has("paramC")) args.optDouble("paramC").toFloat().coerceIn(0f, 1f) else type.defaultParamC,
+                    paramD = if (args.has("paramD")) args.optDouble("paramD").toFloat().coerceIn(0f, 1f) else type.defaultParamD,
+                    colorAArgb = colA,
+                    colorBArgb = colB,
+                    blendMode = blendParsed ?: LayerBlendMode.SCREEN,
+                    seed = if (args.has("seed")) args.optInt("seed", 1337) else 1337
+                )
+                if (targetLayerId == null) {
+                    mutateProject(immediateSave = true) { p -> p.copy(effects = p.effects + effect) }
                 } else {
-                    val targetRaw = args.optString("target", "master").trim()
-                    val targetLayerId = if (targetRaw.isBlank() || targetRaw.equals("master", ignoreCase = true)) null else targetRaw
-                    val intensity = if (args.has("intensity")) args.optDouble("intensity").toFloat() else type.defaultIntensity
-                    val paramA = if (args.has("paramA")) args.optDouble("paramA").toFloat() else type.defaultParamA
-                    val paramB = if (args.has("paramB")) args.optDouble("paramB").toFloat() else type.defaultParamB
-                    val added = addEffectInternal(targetLayerId, type, intensity, paramA, paramB)
-                    if (added == null) {
-                        JSONObject().put("isError", true).put("message", "Target layer not found: $targetRaw")
-                    } else {
-                        pulseMcpCursor(0.50f, 0.30f, "MCP · + ${type.label}", if (targetLayerId == null) "Master FX" else "Layer FX")
-                        JSONObject().put("ok", true)
-                            .put("effectId", added.id)
-                            .put("effectType", added.type.name)
-                            .put("label", added.type.label)
-                            .put("target", targetLayerId ?: "master")
-                            .put("intensity", added.intensity.toDouble())
-                            .put("paramA", added.paramA.toDouble())
-                            .put("paramB", added.paramB.toDouble())
-                    }
+                    if (project.layers.none { it.id == targetLayerId }) return err("Target layer not found: $targetRaw")
+                    updateLayer(targetLayerId) { l -> l.copy(effects = l.effects + effect) }
+                }
+                pulseMcpCursor(0.50f, 0.30f, "MCP · + ${type.label}", ColorUtil.formatHex(colA))
+                JSONObject().apply {
+                    put("ok", true)
+                    put("effectId", effect.id)
+                    put("effectType", effect.type.name)
+                    put("label", effect.type.label)
+                    put("target", targetLayerId ?: "master")
+                    put("intensity", effect.intensity.toDouble())
+                    put("paramA", effect.paramA.toDouble())
+                    put("paramB", effect.paramB.toDouble())
+                    put("paramC", effect.paramC.toDouble())
+                    put("paramD", effect.paramD.toDouble())
+                    put("colorA", ColorUtil.formatHex(effect.colorAArgb))
+                    put("colorB", ColorUtil.formatHex(effect.colorBArgb))
+                    put("blendMode", effect.blendMode.name)
+                    put("seed", effect.seed)
                 }
             }
             "update_effect" -> {
                 val effectId = args.optString("effectId").trim()
-                if (effectId.isBlank()) {
-                    JSONObject().put("isError", true).put("message", "effectId is required")
-                } else {
-                    val targetRaw = args.optString("target", "master").trim()
-                    val targetLayerId = if (targetRaw.isBlank() || targetRaw.equals("master", ignoreCase = true)) null else targetRaw
-                    val found = if (targetLayerId == null) {
-                        project.effects.any { it.id == effectId }
-                    } else {
-                        project.layers.find { it.id == targetLayerId }?.effects?.any { it.id == effectId } == true
-                    }
-                    if (!found) {
-                        JSONObject().put("isError", true).put("message", "Effect $effectId not found on ${targetLayerId ?: "master"}")
-                    } else {
-                        pulseMcpCursor(0.42f, 0.80f, "MCP · update_effect", effectId.take(8))
-                        updateEffect(targetLayerId, effectId) { fx ->
-                            fx.copy(
-                                intensity = if (args.has("intensity")) args.optDouble("intensity").toFloat().coerceIn(0f, 1f) else fx.intensity,
-                                paramA = if (args.has("paramA")) args.optDouble("paramA").toFloat().coerceIn(0f, 1f) else fx.paramA,
-                                paramB = if (args.has("paramB")) args.optDouble("paramB").toFloat().coerceIn(0f, 1f) else fx.paramB,
-                                enabled = if (args.has("enabled")) args.optBoolean("enabled", fx.enabled) else fx.enabled
-                            )
-                        }
-                        JSONObject().put("ok", true).put("effectId", effectId).put("target", targetLayerId ?: "master")
-                    }
+                if (effectId.isBlank()) return err("effectId is required")
+                val targetRaw = args.optString("target", "master").trim()
+                val targetLayerId = if (targetRaw.isBlank() || targetRaw.equals("master", ignoreCase = true)) null else targetRaw
+                val found = if (targetLayerId == null) project.effects.any { it.id == effectId }
+                else project.layers.find { it.id == targetLayerId }?.effects?.any { it.id == effectId } == true
+                if (!found) return err("Effect $effectId not found on ${targetLayerId ?: "master"}")
+                val (blendParsed, blendErr) = parseStrictEnum<LayerBlendMode>(args, "blendMode")
+                if (blendErr != null) return err(blendErr)
+                val colA = if (args.has("colorA")) ColorUtil.parseColorArgb(args.get("colorA")) ?: return err("Invalid colorA") else null
+                val colB = if (args.has("colorB")) ColorUtil.parseColorArgb(args.get("colorB")) ?: return err("Invalid colorB") else null
+                pulseMcpCursor(0.42f, 0.80f, "MCP · update_effect", effectId.take(8))
+                updateEffect(targetLayerId, effectId) { fx ->
+                    fx.copy(
+                        intensity = if (args.has("intensity")) args.optDouble("intensity").toFloat().coerceIn(0f, 1f) else fx.intensity,
+                        paramA = if (args.has("paramA")) args.optDouble("paramA").toFloat().coerceIn(0f, 1f) else fx.paramA,
+                        paramB = if (args.has("paramB")) args.optDouble("paramB").toFloat().coerceIn(0f, 1f) else fx.paramB,
+                        paramC = if (args.has("paramC")) args.optDouble("paramC").toFloat().coerceIn(0f, 1f) else fx.paramC,
+                        paramD = if (args.has("paramD")) args.optDouble("paramD").toFloat().coerceIn(0f, 1f) else fx.paramD,
+                        colorAArgb = colA ?: fx.colorAArgb,
+                        colorBArgb = colB ?: fx.colorBArgb,
+                        blendMode = blendParsed ?: fx.blendMode,
+                        seed = if (args.has("seed")) args.optInt("seed", fx.seed) else fx.seed,
+                        enabled = if (args.has("enabled")) args.optBoolean("enabled", fx.enabled) else fx.enabled
+                    )
                 }
+                JSONObject().put("ok", true).put("effectId", effectId).put("target", targetLayerId ?: "master")
             }
             "remove_effect" -> {
                 val effectId = args.optString("effectId").trim()
@@ -1373,20 +1919,166 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 clearEffects(targetLayerId)
                 JSONObject().put("ok", true).put("target", targetLayerId ?: "master")
             }
-            // ---- Keyframes & Speed Curves ----
+            "set_effect_order" -> {
+                val targetRaw = args.optString("target", "master").trim()
+                val targetLayerId = if (targetRaw.isBlank() || targetRaw.equals("master", ignoreCase = true)) null else targetRaw
+                val arr = args.optJSONArray("effectIds") ?: return err("effectIds array is required")
+                val order = (0 until arr.length()).map { arr.optString(it) }
+                fun reorder(list: List<AppliedEffect>): List<AppliedEffect> {
+                    val map = list.associateBy { it.id }
+                    val ordered = order.mapNotNull { map[it] }
+                    val rest = list.filter { it.id !in order }
+                    return ordered + rest
+                }
+                if (targetLayerId == null) mutateProject(immediateSave = true) { p -> p.copy(effects = reorder(p.effects)) }
+                else {
+                    if (project.layers.none { it.id == targetLayerId }) return err("Layer not found: $targetLayerId")
+                    updateLayer(targetLayerId) { l -> l.copy(effects = reorder(l.effects)) }
+                }
+                JSONObject().put("ok", true).put("target", targetLayerId ?: "master")
+            }
+            "apply_effect_preset" -> {
+                val presetName = args.optString("preset").trim()
+                val preset = EffectPresets.find(presetName) ?: return err("Unknown preset '$presetName'. Available: ${EffectPresets.all.joinToString { it.id }}")
+                val targetRaw = args.optString("target", "master").trim()
+                val targetLayerId = if (targetRaw.isBlank() || targetRaw.equals("master", ignoreCase = true)) null else targetRaw
+                val replace = args.optBoolean("replaceExisting", false)
+                val applyGrade = args.optBoolean("applyColorGrade", true)
+                val freshFx = preset.effects.map { it.copy(id = UUID.randomUUID().toString()) }
+                if (targetLayerId == null) {
+                    mutateProject(immediateSave = true) { p ->
+                        p.copy(
+                            effects = if (replace) freshFx else p.effects + freshFx,
+                            colorGrade = if (applyGrade && preset.colorGrade != null) preset.colorGrade else p.colorGrade
+                        )
+                    }
+                } else {
+                    if (project.layers.none { it.id == targetLayerId }) return err("Layer not found: $targetLayerId")
+                    updateLayer(targetLayerId) { l -> l.copy(effects = if (replace) freshFx else l.effects + freshFx) }
+                    if (applyGrade && preset.colorGrade != null) updateColorGrade { preset.colorGrade }
+                }
+                pulseMcpCursor(0.50f, 0.30f, "MCP · Preset", preset.label)
+                JSONObject().put("ok", true).put("preset", preset.id).put("appliedEffects", encodeEffectsArray(freshFx))
+            }
+            // ---- Captions ----
+            "list_captions" -> encodeCaptionsResource(project)
+            "generate_captions_whisper" -> {
+                val targetId = args.optString("layerId").ifBlank { _selectedLayerId.value ?: "" }
+                val layer = project.layers.find { it.id == targetId }
+                val uri = layer?.mediaUri
+                if (layer == null || uri.isNullOrBlank()) err("Select or specify a VIDEO/AUDIO layerId with mediaUri")
+                else {
+                    val cfg = _captionSettings.value.let { base ->
+                        base.copy(
+                            whisperServerUrl = args.optString("serverUrl", base.whisperServerUrl).ifBlank { base.whisperServerUrl },
+                            language = args.optString("language", base.language).ifBlank { base.language },
+                            wordsPerCaption = if (args.has("wordsPerCaption")) args.optInt("wordsPerCaption", base.wordsPerCaption).coerceIn(1, 10) else base.wordsPerCaption,
+                            positionY = if (args.has("positionY")) args.optDouble("positionY").toFloat().coerceIn(-0.9f, 0.9f) else base.positionY,
+                            scale = if (args.has("scale")) args.optDouble("scale").toFloat().coerceIn(0.35f, 2.4f) else base.scale,
+                            uppercase = if (args.has("uppercase")) args.optBoolean("uppercase", base.uppercase) else base.uppercase,
+                            animPreset = if (args.has("animPreset")) {
+                                runCatching { CaptionAnimPreset.valueOf(args.optString("animPreset").uppercase()) }.getOrDefault(base.animPreset)
+                            } else base.animPreset
+                        )
+                    }
+                    _captionSettings.value = cfg
+                    val wav = WhisperCaptionEngine.extractWav16kMono(app, uri, layer.durationMs)
+                    if (wav == null) err("No decodable audio track in ${layer.name}")
+                    else {
+                        val res = WhisperCaptionEngine.transcribeWithWhisperServer(cfg.whisperServerUrl, wav, cfg.language, layer.startMs, cfg.wordsPerCaption)
+                        res.fold(
+                            onSuccess = { segs ->
+                                val created = commitCaptionSegments(segs, cfg, "MCP whisper.cpp")
+                                JSONObject().put("ok", true).put("createdCount", created.size).put("layerIds", JSONArray(created.map { it.id }))
+                            },
+                            onFailure = { e -> err(e.localizedMessage ?: "whisper.cpp server error") }
+                        )
+                    }
+                }
+            }
+            "import_captions_srt" -> {
+                val content = args.optString("content")
+                if (content.isBlank()) err("content (SRT/VTT text) is required")
+                else {
+                    val cfg = _captionSettings.value.let { base ->
+                        base.copy(
+                            wordsPerCaption = if (args.has("wordsPerCaption")) args.optInt("wordsPerCaption", base.wordsPerCaption).coerceIn(1, 10) else base.wordsPerCaption,
+                            positionY = if (args.has("positionY")) args.optDouble("positionY").toFloat().coerceIn(-0.9f, 0.9f) else base.positionY,
+                            scale = if (args.has("scale")) args.optDouble("scale").toFloat().coerceIn(0.35f, 2.4f) else base.scale,
+                            uppercase = if (args.has("uppercase")) args.optBoolean("uppercase", base.uppercase) else base.uppercase,
+                            animPreset = if (args.has("animPreset")) {
+                                runCatching { CaptionAnimPreset.valueOf(args.optString("animPreset").uppercase()) }.getOrDefault(base.animPreset)
+                            } else base.animPreset
+                        )
+                    }
+                    _captionSettings.value = cfg
+                    val overrideStart = if (args.has("layerStartMs")) args.optLong("layerStartMs", 0L) else null
+                    val created = importCaptionsFromSrt(content, overrideStart)
+                    JSONObject().put("ok", true).put("createdCount", created)
+                }
+            }
+            "create_captions_batch" -> {
+                val segArr = args.optJSONArray("segments")
+                if (segArr == null || segArr.length() == 0) err("segments array [{startMs, endMs, text}] is required")
+                else {
+                    val cfg = _captionSettings.value.let { base ->
+                        base.copy(
+                            positionY = if (args.has("positionY")) args.optDouble("positionY").toFloat().coerceIn(-0.9f, 0.9f) else base.positionY,
+                            scale = if (args.has("scale")) args.optDouble("scale").toFloat().coerceIn(0.35f, 2.4f) else base.scale,
+                            uppercase = if (args.has("uppercase")) args.optBoolean("uppercase", base.uppercase) else base.uppercase,
+                            animPreset = if (args.has("animPreset")) {
+                                runCatching { CaptionAnimPreset.valueOf(args.optString("animPreset").uppercase()) }.getOrDefault(base.animPreset)
+                            } else base.animPreset
+                        )
+                    }
+                    _captionSettings.value = cfg
+                    val segments = (0 until segArr.length()).mapNotNull { i ->
+                        val s = segArr.optJSONObject(i) ?: return@mapNotNull null
+                        val txt = s.optString("text").trim()
+                        if (txt.isEmpty()) return@mapNotNull null
+                        val st = s.optLong("startMs", 0L).coerceAtLeast(0L)
+                        val en = s.optLong("endMs", st + 1500L).coerceAtLeast(st + 250L)
+                        CaptionSegment(startMs = st, endMs = en, text = txt)
+                    }
+                    val created = commitCaptionSegments(segments, cfg, "MCP batch")
+                    JSONObject().put("ok", true).put("createdCount", created.size).put("layerIds", JSONArray(created.map { it.id }))
+                }
+            }
+            "style_all_captions" -> {
+                val cfg = _captionSettings.value.let { base ->
+                    base.copy(
+                        positionY = if (args.has("positionY")) args.optDouble("positionY").toFloat().coerceIn(-0.9f, 0.9f) else base.positionY,
+                        scale = if (args.has("scale")) args.optDouble("scale").toFloat().coerceIn(0.35f, 2.4f) else base.scale,
+                        uppercase = if (args.has("uppercase")) args.optBoolean("uppercase", base.uppercase) else base.uppercase,
+                        animPreset = if (args.has("animPreset")) {
+                            runCatching { CaptionAnimPreset.valueOf(args.optString("animPreset").uppercase()) }.getOrDefault(base.animPreset)
+                        } else base.animPreset
+                    )
+                }
+                _captionSettings.value = cfg
+                val accent = if (args.has("accentTone")) ColorUtil.parseColorArgb(args.get("accentTone")) ?: return err("Invalid accentTone color") else null
+                val (fxParsed, fxErr) = parseStrictEnum<EffectType>(args, "effectType")
+                if (fxErr != null) return err(fxErr)
+                val count = styleAllCaptions(cfg, accent, fxParsed)
+                JSONObject().put("ok", true).put("styledCount", count)
+            }
+            "clear_captions" -> JSONObject().put("ok", true).put("removedCount", clearAllCaptions())
+            // ---- Keyframes, Speed Curves & TRUE Color Animation ----
             "add_keyframe" -> {
                 val targetId = args.optString("layerId").ifBlank { _selectedLayerId.value ?: "" }
-                val prop = runCatching { AnimatableProperty.valueOf(args.optString("property", "ROTATION").uppercase()) }.getOrDefault(AnimatableProperty.ROTATION)
-                val timeMs = args.optLong("timeMs", _playheadMs.value)
+                if (project.layers.none { it.id == targetId }) return err("Layer not found: $targetId")
+                val (propParsed, pErr) = parseStrictEnum<AnimatableProperty>(args, "property")
+                if (pErr != null) return err(pErr)
+                val (easeParsed, eErr) = parseStrictEnum<EasingType>(args, "easing")
+                if (eErr != null) return err(eErr)
+                val prop = propParsed ?: AnimatableProperty.ROTATION
+                val timeMs = args.optLong("timeMs", _playheadMs.value).coerceAtLeast(0L)
                 val value = args.optDouble("value", 0.0).toFloat()
-                val easing = runCatching { EasingType.valueOf(args.optString("easing", "BEZIER").uppercase()) }.getOrDefault(EasingType.BEZIER)
-                val normT = (timeMs.toFloat() / maxOf(project.durationMs, timeMs, 1L)).coerceIn(0f, 1f)
-                pulseMcpCursor(0.28f + normT * 0.58f, 0.72f, "MCP · + Keyframe", "${prop.shortLabel} = ${"%.1f".format(value)}")
+                val easing = easeParsed ?: EasingType.BEZIER
+                pulseMcpCursor(0.50f, 0.72f, "MCP · + Keyframe", "${prop.shortLabel} = ${"%.2f".format(value)}")
                 seekTo(timeMs)
-                mutateProject { p ->
-                    val updatedLayers = p.layers.map { l ->
-                        if (l.id != targetId) l else upsertKeyframeOnLayer(l, prop, timeMs, value, easing)
-                    }
+                mutateProject(immediateSave = true) { p ->
+                    val updatedLayers = p.layers.map { l -> if (l.id != targetId) l else upsertKeyframeOnLayer(l, prop, timeMs, value, easing) }
                     val maxEnd = updatedLayers.maxOfOrNull { it.startMs + it.durationMs } ?: p.durationMs
                     p.copy(durationMs = maxOf(p.durationMs, maxEnd), layers = updatedLayers)
                 }
@@ -1395,7 +2087,6 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             "remove_keyframe" -> {
                 val targetId = args.optString("layerId").ifBlank { _selectedLayerId.value ?: "" }
                 val kfId = args.optString("keyframeId")
-                pulseMcpCursor(0.45f, 0.72f, "MCP · remove_keyframe", kfId.take(8))
                 deleteKeyframe(targetId, kfId)
                 JSONObject().put("ok", true).put("removed", kfId)
             }
@@ -1408,129 +2099,347 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     x2 = args.optDouble("x2", 0.36).toFloat().coerceIn(0f, 1f),
                     y2 = args.optDouble("y2", 1.0).toFloat().coerceIn(-0.6f, 1.8f)
                 )
-                pulseMcpCursor(0.50f, 0.68f, "MCP · speed_curve", "cubic(${"%.2f".format(curve.x1)}, ${"%.2f".format(curve.y1)})")
                 updateKeyframeEasing(targetId, kfId, EasingType.BEZIER, curve)
                 JSONObject().put("ok", true).put("curve", JSONArray(listOf(curve.x1, curve.y1, curve.x2, curve.y2)))
             }
+            "set_color_keyframe" -> {
+                val layerOrBg = args.optString("layerId", "background").trim().ifBlank { "background" }
+                val colorTarget = args.optString("target", "gradient_stop:0").trim().ifBlank { "gradient_stop:0" }
+                val timeMs = args.optLong("timeMs", 0L).coerceAtLeast(0L)
+                val colorArgb = ColorUtil.parseColorArgb(args.opt("color")) ?: return err("color is required (#RRGGBB, #AARRGGBB, or ARGB integer)")
+                val (easeParsed, eErr) = parseStrictEnum<EasingType>(args, "easing")
+                if (eErr != null) return err(eErr)
+                val (interpParsed, iErr) = parseStrictEnum<ColorInterpolation>(args, "interpolation")
+                if (iErr != null) return err(iErr)
+                val newKf = ColorKeyframe(
+                    target = colorTarget,
+                    timeMs = timeMs,
+                    colorArgb = colorArgb,
+                    easing = easeParsed ?: EasingType.LINEAR,
+                    interpolation = interpParsed ?: ColorInterpolation.RGB
+                )
+                if (layerOrBg.equals("background", ignoreCase = true) || layerOrBg.equals("master", ignoreCase = true)) {
+                    mutateProject(immediateSave = true) { p ->
+                        val filtered = p.backgroundColorKeyframes.filterNot { it.target == colorTarget && kotlin.math.abs(it.timeMs - timeMs) <= 20L }
+                        p.copy(backgroundColorKeyframes = (filtered + newKf).sortedBy { it.timeMs })
+                    }
+                } else {
+                    if (project.layers.none { it.id == layerOrBg }) return err("Layer not found: $layerOrBg")
+                    mutateProject(immediateSave = true) { p ->
+                        p.copy(layers = p.layers.map { l ->
+                            if (l.id != layerOrBg) l else {
+                                val filtered = l.colorKeyframes.filterNot { it.target == colorTarget && kotlin.math.abs(it.timeMs - timeMs) <= 20L }
+                                l.copy(colorKeyframes = (filtered + newKf).sortedBy { it.timeMs })
+                            }
+                        })
+                    }
+                }
+                pulseMcpCursor(0.50f, 0.30f, "MCP · Color Key", "${ColorUtil.formatHex(colorArgb)} @ ${timeMs}ms")
+                JSONObject().put("ok", true).put("keyframeId", newKf.id).put("layerId", layerOrBg).put("target", colorTarget).put("timeMs", timeMs).put("color", ColorUtil.formatHex(colorArgb))
+            }
+            "remove_color_keyframe" -> {
+                val layerOrBg = args.optString("layerId", "background").trim()
+                val kfId = args.optString("keyframeId").trim()
+                if (layerOrBg.equals("background", ignoreCase = true) || layerOrBg.equals("master", ignoreCase = true)) {
+                    mutateProject(immediateSave = true) { p -> p.copy(backgroundColorKeyframes = p.backgroundColorKeyframes.filterNot { it.id == kfId }) }
+                } else {
+                    mutateProject(immediateSave = true) { p ->
+                        p.copy(layers = p.layers.map { l ->
+                            if (l.id != layerOrBg) l else l.copy(colorKeyframes = l.colorKeyframes.filterNot { it.id == kfId })
+                        })
+                    }
+                }
+                JSONObject().put("ok", true).put("removed", kfId)
+            }
+            "set_effect_keyframe" -> {
+                val fxId = args.optString("effectId").trim()
+                val targetRaw = args.optString("target", "master").trim()
+                val targetLayerId = if (targetRaw.isBlank() || targetRaw.equals("master", ignoreCase = true)) null else targetRaw
+                val (paramParsed, pErr) = parseStrictEnum<EffectParamKey>(args, "param")
+                if (pErr != null || paramParsed == null) return err(pErr ?: "param is required")
+                val timeMs = args.optLong("timeMs", 0L).coerceAtLeast(0L)
+                val (easeParsed, eErr) = parseStrictEnum<EasingType>(args, "easing")
+                if (eErr != null) return err(eErr)
+                val (interpParsed, iErr) = parseStrictEnum<ColorInterpolation>(args, "interpolation")
+                if (iErr != null) return err(iErr)
+                val isColor = paramParsed == EffectParamKey.COLOR_A || paramParsed == EffectParamKey.COLOR_B
+                val colVal = if (isColor) ColorUtil.parseColorArgb(args.opt("color")) ?: return err("color is required for $paramParsed") else 0xFFFFFFFF
+                val scalarVal = if (!isColor) {
+                    if (!args.has("value")) return err("value (0..1) is required for $paramParsed")
+                    args.optDouble("value").toFloat().coerceIn(0f, 1f)
+                } else 0f
+                val kf = EffectKeyframe(
+                    param = paramParsed,
+                    timeMs = timeMs,
+                    value = scalarVal,
+                    colorArgb = colVal,
+                    easing = easeParsed ?: EasingType.LINEAR,
+                    interpolation = interpParsed ?: ColorInterpolation.RGB
+                )
+                val found = if (targetLayerId == null) project.effects.any { it.id == fxId }
+                else project.layers.find { it.id == targetLayerId }?.effects?.any { it.id == fxId } == true
+                if (!found) return err("Effect $fxId not found on ${targetLayerId ?: "master"}")
+                updateEffect(targetLayerId, fxId) { fx ->
+                    val filtered = fx.keyframes.filterNot { it.param == paramParsed && kotlin.math.abs(it.timeMs - timeMs) <= 20L }
+                    fx.copy(keyframes = (filtered + kf).sortedBy { it.timeMs })
+                }
+                JSONObject().put("ok", true).put("keyframeId", kf.id).put("effectId", fxId).put("param", paramParsed.name).put("timeMs", timeMs)
+            }
+            "set_grade_keyframe" -> {
+                val (propParsed, pErr) = parseStrictEnum<GradeAnimProperty>(args, "property")
+                if (pErr != null || propParsed == null) return err(pErr ?: "property is required")
+                val (easeParsed, eErr) = parseStrictEnum<EasingType>(args, "easing")
+                if (eErr != null) return err(eErr)
+                val timeMs = args.optLong("timeMs", 0L).coerceAtLeast(0L)
+                val value = args.optDouble("value").toFloat().coerceIn(propParsed.minValue, propParsed.maxValue)
+                val kf = GradeKeyframe(property = propParsed, timeMs = timeMs, value = value, easing = easeParsed ?: EasingType.LINEAR)
+                mutateProject(immediateSave = true) { p ->
+                    val filtered = p.gradeKeyframes.filterNot { it.property == propParsed && kotlin.math.abs(it.timeMs - timeMs) <= 20L }
+                    p.copy(gradeKeyframes = (filtered + kf).sortedBy { it.timeMs })
+                }
+                JSONObject().put("ok", true).put("keyframeId", kf.id).put("property", propParsed.name).put("timeMs", timeMs).put("value", value.toDouble())
+            }
+            "set_palette_animation" -> {
+                val targetRaw = args.optString("target", "background").trim().ifBlank { "background" }
+                val stopIdx = args.optInt("stopIndex", 0).coerceAtLeast(0)
+                val colorsArr = args.optJSONArray("colors") ?: return err("colors array is required")
+                if (colorsArr.length() < 2) return err("colors array must contain at least 2 colors")
+                val parsedColors = mutableListOf<Long>()
+                for (i in 0 until colorsArr.length()) {
+                    val c = ColorUtil.parseColorArgb(colorsArr.opt(i)) ?: return err("colors[$i] is not a valid color")
+                    parsedColors.add(c)
+                }
+                val startMs = args.optLong("startMs", 0L).coerceAtLeast(0L)
+                val endMs = args.optLong("endMs", project.durationMs).coerceAtLeast(startMs + 100L)
+                val (interpParsed, iErr) = parseStrictEnum<ColorInterpolation>(args, "interpolation")
+                if (iErr != null) return err(iErr)
+                val (easeParsed, eErr) = parseStrictEnum<EasingType>(args, "easing")
+                if (eErr != null) return err(eErr)
+                val track = "gradient_stop:$stopIdx"
+                val newKfs = parsedColors.mapIndexed { idx, col ->
+                    val t = startMs + ((endMs - startMs) * idx) / (parsedColors.size - 1)
+                    ColorKeyframe(target = track, timeMs = t, colorArgb = col, easing = easeParsed ?: EasingType.LINEAR, interpolation = interpParsed ?: ColorInterpolation.HSV)
+                }
+                if (targetRaw.equals("background", ignoreCase = true) || targetRaw.equals("master", ignoreCase = true)) {
+                    mutateProject(immediateSave = true) { p ->
+                        p.copy(backgroundColorKeyframes = (p.backgroundColorKeyframes.filterNot { it.target == track } + newKfs).sortedBy { it.timeMs })
+                    }
+                } else {
+                    if (project.layers.none { it.id == targetRaw }) return err("Layer not found: $targetRaw")
+                    mutateProject(immediateSave = true) { p ->
+                        p.copy(layers = p.layers.map { l ->
+                            if (l.id != targetRaw) l else l.copy(colorKeyframes = (l.colorKeyframes.filterNot { it.target == track } + newKfs).sortedBy { it.timeMs })
+                        })
+                    }
+                }
+                pulseMcpCursor(0.50f, 0.30f, "MCP · Palette Anim", "${parsedColors.size} colors")
+                JSONObject().put("ok", true).put("target", targetRaw).put("track", track).put("keyframeCount", newKfs.size)
+            }
+            // ---- Color Grading & Gradient Fixes ----
             "set_color_grade" -> {
-                pulseMcpCursor(0.52f, 0.28f, "MCP · color_grade", "Live LUT update")
-                updateColorGrade { c ->
-                    c.copy(
+                val shTint = if (args.has("shadowTint")) ColorUtil.parseColorArgb(args.get("shadowTint")) ?: return err("Invalid shadowTint") else null
+                val hiTint = if (args.has("highlightTint")) ColorUtil.parseColorArgb(args.get("highlightTint")) ?: return err("Invalid highlightTint") else null
+                pulseMcpCursor(0.52f, 0.28f, "MCP · color_grade", "Composite grade updated")
+                mutateProject(immediateSave = true) { p ->
+                    val c = p.colorGrade
+                    p.copy(colorGrade = c.copy(
                         exposure = if (args.has("exposure")) args.optDouble("exposure").toFloat().coerceIn(-1f, 1f) else c.exposure,
-                        contrast = if (args.has("contrast")) args.optDouble("contrast").toFloat().coerceIn(0.2f, 2.2f) else c.contrast,
+                        contrast = if (args.has("contrast")) args.optDouble("contrast").toFloat().coerceIn(0.2f, 2.4f) else c.contrast,
                         highlights = if (args.has("highlights")) args.optDouble("highlights").toFloat().coerceIn(-1f, 1f) else c.highlights,
                         shadows = if (args.has("shadows")) args.optDouble("shadows").toFloat().coerceIn(-1f, 1f) else c.shadows,
                         grain = if (args.has("grain")) args.optDouble("grain").toFloat().coerceIn(0f, 1f) else c.grain,
                         vignette = if (args.has("vignette")) args.optDouble("vignette").toFloat().coerceIn(0f, 1f) else c.vignette,
-                        saturation = if (args.has("saturation")) args.optDouble("saturation").toFloat().coerceIn(0f, 2f) else c.saturation,
+                        saturation = if (args.has("saturation")) args.optDouble("saturation").toFloat().coerceIn(0f, 2.5f) else c.saturation,
+                        vibrance = if (args.has("vibrance")) args.optDouble("vibrance").toFloat().coerceIn(-1f, 1f) else c.vibrance,
                         temperature = if (args.has("temperature")) args.optDouble("temperature").toFloat().coerceIn(-1f, 1f) else c.temperature,
                         tint = if (args.has("tint")) args.optDouble("tint").toFloat().coerceIn(-1f, 1f) else c.tint,
-                        fade = if (args.has("fade")) args.optDouble("fade").toFloat().coerceIn(0f, 1f) else c.fade,
-                        monochrome = if (args.has("monochrome")) args.optBoolean("monochrome") else c.monochrome
-                    )
+                        fade = if (args.has("fade")) args.optDouble("fade").toFloat().coerceIn(0f, 0.8f) else c.fade,
+                        monochrome = if (args.has("monochrome")) args.optBoolean("monochrome") else c.monochrome,
+                        lift = if (args.has("lift")) args.optDouble("lift").toFloat().coerceIn(-0.5f, 0.5f) else c.lift,
+                        gamma = if (args.has("gamma")) args.optDouble("gamma").toFloat().coerceIn(0.25f, 2.5f) else c.gamma,
+                        gain = if (args.has("gain")) args.optDouble("gain").toFloat().coerceIn(0.25f, 2.5f) else c.gain,
+                        shadowTintArgb = shTint ?: c.shadowTintArgb,
+                        highlightTintArgb = hiTint ?: c.highlightTintArgb,
+                        splitToneBalance = if (args.has("splitToneBalance")) args.optDouble("splitToneBalance").toFloat().coerceIn(0f, 1f) else c.splitToneBalance,
+                        lutPreset = if (args.has("lutPreset")) args.optString("lutPreset").ifBlank { null } else c.lutPreset
+                    ))
                 }
-                JSONObject().put("ok", true).put("updatedGrade", true)
+                val updated = _activeProject.value?.colorGrade ?: project.colorGrade
+                JSONObject().put("ok", true).put("colorGrade", ProjectJsonCodec.encodeColorGrade(updated))
+            }
+            "reset_color_grade" -> {
+                mutateProject(immediateSave = true) { it.copy(colorGrade = ColorGrade(), gradeKeyframes = emptyList()) }
+                JSONObject().put("ok", true).put("colorGrade", ProjectJsonCodec.encodeColorGrade(ColorGrade()))
             }
             "set_gradient" -> {
-                val rawTarget = args.optString("layerId").ifBlank { _selectedLayerId.value ?: "background" }
-                val mode = runCatching { GradientMode.valueOf(args.optString("mode", "LINEAR").uppercase()) }.getOrDefault(GradientMode.LINEAR)
-                val angle = args.optDouble("angleDeg", 45.0).toFloat()
-                val radiusScale = args.optDouble("radiusScale", 1.0).toFloat().coerceIn(0.2f, 2.5f)
-                pulseMcpCursor(0.50f, 0.30f, "MCP · gradient", "${mode.label} ${angle.toInt()}°")
-                if (rawTarget.equals("background", ignoreCase = true) || rawTarget.equals("master", ignoreCase = true)) {
-                    mutateProject { p ->
-                        p.copy(
-                            backgroundGradient = p.backgroundGradient.copy(
-                                mode = mode,
-                                angleDeg = angle,
-                                radiusScale = if (args.has("radiusScale")) radiusScale else p.backgroundGradient.radiusScale
-                            )
-                        )
-                    }
-                    JSONObject().put("ok", true).put("target", "background").put("mode", mode.name).put("angleDeg", angle.toDouble())
+                val rawTarget = args.optString("target").ifBlank { args.optString("layerId").ifBlank { _selectedLayerId.value ?: "background" } }
+                val (modeParsed, modeErr) = parseStrictEnum<GradientMode>(args, "mode")
+                if (modeErr != null) return err(modeErr)
+                val (cxVal, cxErr) = parseStrictRange(args, "centerX", 0.0, 1.0)
+                if (cxErr != null) return err(cxErr)
+                val (cyVal, cyErr) = parseStrictRange(args, "centerY", 0.0, 1.0)
+                if (cyErr != null) return err(cyErr)
+                val (radVal, radErr) = parseStrictRange(args, "radiusScale", 0.1, 4.0)
+                if (radErr != null) return err(radErr)
+
+                val parsedStops: List<GradientStop>? = if (args.has("stops")) {
+                    val arr = args.optJSONArray("stops") ?: return err("stops must be an array of {position, color}")
+                    val res = ColorUtil.parseGradientStops(arr)
+                    res.getOrElse { return err(it.message ?: "Invalid stops array") }
+                } else null
+
+                val isBg = rawTarget.equals("background", ignoreCase = true) || rawTarget.equals("master", ignoreCase = true)
+                if (!isBg && project.layers.none { it.id == rawTarget }) {
+                    return err("Target layer not found: $rawTarget")
+                }
+
+                fun applyGrad(cur: GradientConfig): GradientConfig = cur.copy(
+                    mode = modeParsed ?: cur.mode,
+                    angleDeg = if (args.has("angleDeg")) args.optDouble("angleDeg").toFloat() else cur.angleDeg,
+                    centerX = cxVal ?: cur.centerX,
+                    centerY = cyVal ?: cur.centerY,
+                    radiusScale = radVal ?: cur.radiusScale,
+                    sweepStartDeg = if (args.has("sweepStartDeg")) args.optDouble("sweepStartDeg").toFloat() else cur.sweepStartDeg,
+                    sweepEndDeg = if (args.has("sweepEndDeg")) args.optDouble("sweepEndDeg").toFloat() else cur.sweepEndDeg,
+                    stops = parsedStops ?: cur.stops
+                )
+
+                val updatedGrad: GradientConfig
+                if (isBg) {
+                    updatedGrad = applyGrad(project.backgroundGradient)
+                    mutateProject(immediateSave = true) { p -> p.copy(backgroundGradient = updatedGrad) }
                 } else {
-                    updateLayer(rawTarget) { l ->
-                        l.copy(
-                            gradient = l.gradient.copy(
-                                mode = mode,
-                                angleDeg = angle,
-                                radiusScale = if (args.has("radiusScale")) radiusScale else l.gradient.radiusScale
-                            )
-                        )
-                    }
-                    JSONObject().put("ok", true).put("target", rawTarget).put("mode", mode.name).put("angleDeg", angle.toDouble())
+                    val targetLayer = project.layers.first { it.id == rawTarget }
+                    updatedGrad = applyGrad(targetLayer.gradient)
+                    updateLayer(rawTarget) { l -> l.copy(gradient = updatedGrad) }
                 }
+                pulseMcpCursor(0.50f, 0.30f, "MCP · gradient", "${updatedGrad.mode.label} · ${updatedGrad.stops.size} stops")
+                JSONObject().put("ok", true).put("target", if (isBg) "background" else rawTarget).put("gradient", ProjectJsonCodec.encodeGradient(updatedGrad))
             }
+            // ---- Node Graph Fixes (Preserves paramValue & Stacks Duplicate Nodes!) ----
             "add_effect_node" -> {
-                val type = runCatching { NodeType.valueOf(args.optString("nodeType", "FILM_GRAIN").uppercase()) }.getOrDefault(NodeType.FILM_GRAIN)
-                val customTitle = args.optString("title", "").ifBlank { null }
-                pulseMcpCursor(0.62f, 0.68f, "MCP · + Node", customTitle ?: type.label)
-                addNode(type)
-                val nodeId = _selectedNodeId.value
-                if (nodeId != null && (customTitle != null || args.has("paramValue"))) {
-                    mutateProject(recordHistory = false) { p ->
-                        p.copy(nodes = p.nodes.map { n ->
-                            if (n.id != nodeId) n else n.copy(
-                                title = customTitle ?: n.title,
-                                paramValue = if (args.has("paramValue")) args.optDouble("paramValue").toFloat().coerceIn(0f, 1f) else n.paramValue
-                            )
-                        })
+                val (typeParsed, typeErr) = parseStrictEnum<NodeType>(args, "nodeType")
+                if (typeErr != null || typeParsed == null) return err(typeErr ?: "nodeType is required")
+                val (pvVal, pvErr) = parseStrictRange(args, "paramValue", 0.0, 1.0)
+                if (pvErr != null) return err(pvErr)
+                val customTitle = args.optString("title", "").ifBlank { typeParsed.label }
+                val bypassed = args.optBoolean("bypassed", false)
+                val autoConnect = args.optBoolean("autoConnect", true)
+                val offset = (project.nodes.size % 5) * 32f
+                val node = EffectNode(
+                    type = typeParsed,
+                    title = customTitle,
+                    x = 180f + offset,
+                    y = 110f + offset * 0.7f,
+                    paramValue = pvVal ?: typeParsed.defaultParam,
+                    bypassed = bypassed
+                )
+                mutateProject(immediateSave = true) { p ->
+                    val nextNodes = p.nodes + node
+                    var nextConns = p.nodeConnections
+                    if (autoConnect && typeParsed != NodeType.MEDIA_INPUT && typeParsed != NodeType.OUTPUT) {
+                        val outNode = p.nodes.firstOrNull { it.type == NodeType.OUTPUT }
+                        val inNode = p.nodes.firstOrNull { it.type == NodeType.MEDIA_INPUT }
+                        if (outNode != null) {
+                            val intoOut = p.nodeConnections.lastOrNull { it.toNodeId == outNode.id }
+                            if (intoOut != null) {
+                                nextConns = nextConns.filterNot { it.id == intoOut.id } +
+                                    NodeConnection(fromNodeId = intoOut.fromNodeId, toNodeId = node.id) +
+                                    NodeConnection(fromNodeId = node.id, toNodeId = outNode.id)
+                            } else if (inNode != null) {
+                                nextConns = nextConns +
+                                    NodeConnection(fromNodeId = inNode.id, toNodeId = node.id) +
+                                    NodeConnection(fromNodeId = node.id, toNodeId = outNode.id)
+                            }
+                        }
                     }
+                    p.copy(nodes = nextNodes, nodeConnections = nextConns)
                 }
-                JSONObject().put("ok", true).put("nodeId", nodeId).put("type", type.name)
+                _selectedNodeId.value = node.id
+                pulseMcpCursor(0.62f, 0.68f, "MCP · + Node", "${node.title} (${"%.2f".format(node.paramValue)})")
+                JSONObject().put("ok", true).put("nodeId", node.id).put("type", node.type.name).put("title", node.title).put("paramValue", node.paramValue.toDouble()).put("bypassed", node.bypassed)
             }
             "update_node" -> {
                 val nodeId = args.optString("nodeId").ifBlank { _selectedNodeId.value ?: "" }
-                if (project.nodes.none { it.id == nodeId }) {
-                    JSONObject().put("isError", true).put("message", "Node not found: $nodeId")
-                } else {
-                    pulseMcpCursor(0.54f, 0.68f, "MCP · update_node", nodeId.take(8))
-                    mutateProject { p ->
-                        p.copy(nodes = p.nodes.map { n ->
-                            if (n.id != nodeId) n else n.copy(
-                                paramValue = if (args.has("paramValue")) args.optDouble("paramValue").toFloat().coerceIn(0f, 1f) else n.paramValue,
-                                bypassed = if (args.has("bypassed")) args.optBoolean("bypassed", n.bypassed) else n.bypassed
-                            )
-                        })
-                    }
-                    JSONObject().put("ok", true).put("nodeId", nodeId)
+                if (project.nodes.none { it.id == nodeId }) return err("Node not found: $nodeId")
+                val (pvVal, pvErr) = parseStrictRange(args, "paramValue", 0.0, 1.0)
+                if (pvErr != null) return err(pvErr)
+                pulseMcpCursor(0.54f, 0.68f, "MCP · update_node", nodeId.take(8))
+                mutateProject(immediateSave = true) { p ->
+                    p.copy(nodes = p.nodes.map { n ->
+                        if (n.id != nodeId) n else n.copy(
+                            title = if (args.has("title")) args.optString("title", n.title).ifBlank { n.title } else n.title,
+                            paramValue = pvVal ?: n.paramValue,
+                            bypassed = if (args.has("bypassed")) args.optBoolean("bypassed", n.bypassed) else n.bypassed
+                        )
+                    })
                 }
+                val updated = _activeProject.value?.nodes?.find { it.id == nodeId }
+                JSONObject().put("ok", true).put("nodeId", nodeId).put("paramValue", updated?.paramValue?.toDouble() ?: 0.0).put("bypassed", updated?.bypassed ?: false)
             }
             "delete_node" -> {
                 val nodeId = args.optString("nodeId").ifBlank { _selectedNodeId.value ?: "" }
+                if (project.nodes.none { it.id == nodeId }) return err("Node not found: $nodeId")
                 pulseMcpCursor(0.84f, 0.68f, "MCP · delete_node", nodeId.take(8))
                 deleteNode(nodeId)
                 JSONObject().put("ok", true).put("deletedNodeId", nodeId)
             }
             "connect_nodes" -> {
-                val fromId = args.optString("fromNodeId")
-                val toId = args.optString("toNodeId")
+                val fromId = args.optString("fromNodeId").trim()
+                val toId = args.optString("toNodeId").trim()
+                if (project.nodes.none { it.id == fromId }) return err("fromNodeId not found: $fromId")
+                if (project.nodes.none { it.id == toId }) return err("toNodeId not found: $toId")
+                if (fromId == toId) return err("Cannot connect a node to itself")
                 pulseMcpCursor(0.52f, 0.72f, "MCP · connect_nodes", "Wiring graph")
                 toggleNodeConnection(fromId, toId)
                 JSONObject().put("ok", true).put("from", fromId).put("to", toId)
             }
             "seek_playhead" -> {
-                val t = args.optLong("timeMs", 0L)
-                val normT = (t.toFloat() / maxOf(project.durationMs, t, 1L)).coerceIn(0f, 1f)
-                pulseMcpCursor(0.28f + normT * 0.58f, 0.56f, "MCP · seek", KeyframeEngine.formatTimecode(t, project.fps))
+                val t = args.optLong("timeMs", 0L).coerceAtLeast(0L)
+                pulseMcpCursor(0.50f, 0.56f, "MCP · seek", KeyframeEngine.formatTimecode(t, project.fps))
                 seekTo(t)
                 JSONObject().put("ok", true).put("playheadMs", _playheadMs.value)
             }
             "trigger_export" -> {
-                val res = runCatching { ExportResolution.valueOf(args.optString("resolution", "FHD_1080").uppercase()) }.getOrDefault(ExportResolution.FHD_1080)
-                val fps = args.optInt("fps", 60).coerceIn(24, 60)
-                pulseMcpCursor(0.86f, 0.08f, "MCP · export", "${res.badge} · ${fps}fps")
-                updateExportConfig { it.copy(resolution = res, fps = fps, bitrateMbps = res.bitrateMbps) }
-                startExport()
-                JSONObject().put("ok", true).put("resolution", res.badge).put("fps", fps)
+                val (resParsed, resErr) = parseStrictEnum<ExportResolution>(args, "resolution")
+                if (resErr != null) return err(resErr)
+                val (qParsed, qErr) = parseStrictEnum<ExportQualityMode>(args, "qualityMode")
+                if (qErr != null) return err(qErr)
+                val res = resParsed ?: ExportResolution.FHD_1080
+                val fps = if (args.has("fps")) {
+                    val f = args.optInt("fps", -1)
+                    if (f !in 24..60) return err("fps must be 24..60")
+                    f
+                } else project.fps.coerceIn(24, 60)
+                val cfg = ExportConfig(
+                    resolution = res,
+                    fps = fps,
+                    bitrateMbps = if (args.has("bitrateMbps")) args.optInt("bitrateMbps", res.bitrateMbps).coerceIn(2, 60) else res.bitrateMbps,
+                    crf = if (args.has("crf")) args.optInt("crf", 20).coerceIn(0, 51) else null,
+                    qualityMode = qParsed ?: ExportQualityMode.VBR,
+                    loopCount = if (args.has("loopCount")) args.optInt("loopCount", 1).coerceIn(1, 5) else 1,
+                    includeGrainOverlay = if (args.has("includeGrainOverlay")) args.optBoolean("includeGrainOverlay", true) else true
+                )
+                updateExportConfig { cfg }
+                val job = startExportJobAsync(cfg) ?: return err("Failed to enqueue export job")
+                pulseMcpCursor(0.86f, 0.08f, "MCP · export", "${job.width}×${job.height} · ${fps}fps")
+                ExportJobManager.toJson(job).put("ok", true).put("resolution", res.badge)
             }
-            else -> JSONObject().put("isError", true).put("message", "Unknown tool: $toolName")
+            else -> err("Unknown tool: $toolName")
         }
+
+        if (!response.optBoolean("isError", false) && toolName in mutatingTools) {
+            persistProjectNow()
+        }
+        return response
     }
 
     override fun onCleared() {
         super.onCleared()
         stopPlayback()
-        mcpServer.stop()
+        // Keep MCP server & running background exports alive only when actively needed
+        if (!ExportJobManager.hasActiveJob(getApplication())) {
+            mcpServer.stop()
+        }
     }
 }

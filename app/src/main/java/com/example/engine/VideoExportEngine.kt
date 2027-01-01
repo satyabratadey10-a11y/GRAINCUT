@@ -5,137 +5,187 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.media.MediaCodec
-import android.media.MediaCodecInfo
-import android.media.MediaCodecList
-import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
-import android.media.MediaMuxer
 import android.net.Uri
-import android.opengl.EGL14
-import android.opengl.EGLConfig
-import android.opengl.EGLContext
-import android.opengl.EGLDisplay
-import android.opengl.EGLExt
-import android.opengl.EGLSurface
-import android.opengl.GLES20
-import android.opengl.GLUtils
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
-import android.view.Surface
 import com.example.model.ExportConfig
+import com.example.model.ExportJobStatus
+import com.example.model.ExportQualityMode
 import com.example.model.ExportState
 import com.example.model.LayerType
 import com.example.model.NodeType
 import com.example.model.VideoProject
+import com.renderrust.RenderRust
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.nio.FloatBuffer
+import java.util.UUID
 import java.util.concurrent.Executors
+import kotlin.math.roundToInt
 
 private const val TAG = "VideoExportEngine"
-private const val EGL_RECORDABLE_ANDROID = 0x3142
+private const val TARGET_CHUNK_BYTES = 24 * 1024 * 1024 // ~24 MB peak YUV420p chunk buffer
 
 /**
- * Hardware-accelerated H.264 MP4 exporter using MediaCodec + MediaMuxer + EGL14.
+ * Pure-Rust H.264 MP4 exporter powered exclusively by [RenderRust] (`Engine.RUST_SW`).
  *
- * Uses EGLExt.eglPresentationTimeANDROID for rock-solid constant frame rate (CFR)
- * timestamps (e.g., exact 60.00 fps / 16,666 us spacing regardless of render time)
- * and renders at full native export resolution (never downscaled to 480p).
+ * Uses zero `MediaCodec`, zero `MediaMuxer`, and zero EGL/OpenGL encoders:
+ * - Renders each frame with the shared GrainCut [FrameRenderer] at exact even dimensions (>= 16x16).
+ * - Converts each frame to fixed-point BT.709 limited-range planar YUV420p (I420).
+ * - Encodes bounded closed-GOP chunks via `RenderRust.encodeYuv420p(..., Engine.RUST_SW)` to keep
+ *   RAM usage safe even on long 1080p60 / 4K exports.
+ * - Stitches all chunk payloads into one single `+faststart` (`moov` before `mdat`) MP4 with
+ *   exact CFR timestamps, BT.709 `colr` tags, and SPS `frame_cropping_flag` exact dimensions.
  */
 object VideoExportEngine {
 
-    private data class EncoderSelection(
-        val codecName: String?,
-        val width: Int,
-        val height: Int
-    )
-
-    private fun alignEven(value: Int, alignment: Int): Int {
-        val align = alignment.coerceAtLeast(2)
-        val rounded = ((value + align / 2) / align) * align
-        return rounded.coerceAtLeast(align)
+    private fun roundEven(value: Int): Int {
+        val v = value.coerceAtLeast(16)
+        return if (v % 2 == 0) v else v + 1
     }
 
-    private fun selectAvcEncoder(
-        desiredW: Int,
-        desiredH: Int,
-        fps: Int
-    ): EncoderSelection {
-        val list = runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos }
-            .getOrDefault(emptyArray())
-
-        data class Candidate(
-            val name: String,
-            val w: Int,
-            val h: Int,
-            val isHardware: Boolean,
-            val supportsRate: Boolean,
-            val exactSize: Boolean
-        )
-
-        val candidates = mutableListOf<Candidate>()
-        for (info in list) {
-            if (!info.isEncoder) continue
-            if (!info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) }) continue
-            val caps = runCatching { info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC) }.getOrNull() ?: continue
-            val vCaps = caps.videoCapabilities ?: continue
-
-            val w = alignEven(desiredW, vCaps.widthAlignment)
-            val h = alignEven(desiredH, vCaps.heightAlignment)
-            val supportsSize = runCatching { vCaps.isSizeSupported(w, h) }.getOrDefault(false)
-            if (!supportsSize) continue
-
-            val supportsRate = runCatching {
-                vCaps.areSizeAndRateSupported(w, h, fps.toDouble())
-            }.getOrDefault(false)
-
-            val isHardware = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                info.isHardwareAccelerated
-            } else {
-                !info.name.startsWith("OMX.google.", ignoreCase = true) &&
-                    !info.name.startsWith("c2.android.", ignoreCase = true)
-            }
-            val exactSize = (w == alignEven(desiredW, 2) && h == alignEven(desiredH, 2))
-            candidates.add(Candidate(info.name, w, h, isHardware, supportsRate, exactSize))
-        }
-
-        val best = candidates.sortedWith(
-            compareByDescending<Candidate> { it.supportsRate }
-                .thenByDescending { it.isHardware }
-                .thenByDescending { it.exactSize }
-        ).firstOrNull()
-
-        return if (best != null) {
-            EncoderSelection(best.name, best.w, best.h)
+    fun computeExactDimensions(project: VideoProject, config: ExportConfig): Pair<Int, Int> {
+        val ratio = project.aspectRatio
+        val shortSide = config.resolution.shortSidePx
+        val rawW = if (ratio.baseW >= ratio.baseH) {
+            (shortSide.toDouble() * ratio.baseW / ratio.baseH).roundToInt()
         } else {
-            // Do NOT silently downgrade resolution to 480p; return aligned desired dimensions and let configure verify.
-            EncoderSelection(null, alignEven(desiredW, 2), alignEven(desiredH, 2))
+            shortSide
         }
+        val rawH = if (ratio.baseH >= ratio.baseW) {
+            (shortSide.toDouble() * ratio.baseH / ratio.baseW).roundToInt()
+        } else {
+            shortSide
+        }
+        return roundEven(rawW) to roundEven(rawH)
     }
 
-    private fun buildFormat(
+    /**
+     * Splits [totalFrames] into bounded chunk sizes keeping peak YUV420p allocation around ~24 MB.
+     * Guarantees every chunk has >= 2 frames when [totalFrames] >= 2 so stitched IDR boundaries
+     * always have at least one P-frame between consecutive IDRs (`idr_pic_id = 0` spec safety).
+     */
+    internal fun computeChunkSizes(totalFrames: Int, frameYuvBytes: Int): List<Int> {
+        if (totalFrames <= 0) return emptyList()
+        if (totalFrames == 1) return listOf(1)
+        val maxPerChunk = (TARGET_CHUNK_BYTES / frameYuvBytes.coerceAtLeast(1)).coerceIn(2, 30)
+        if (totalFrames <= maxPerChunk) return listOf(totalFrames)
+
+        val chunks = mutableListOf<Int>()
+        var remaining = totalFrames
+        while (remaining > 0) {
+            when {
+                remaining <= maxPerChunk -> {
+                    chunks.add(remaining)
+                    remaining = 0
+                }
+                remaining == maxPerChunk + 1 -> {
+                    val first = maxPerChunk - 1
+                    if (first >= 2) {
+                        chunks.add(first)
+                        chunks.add(2)
+                    } else {
+                        chunks.add(remaining)
+                    }
+                    remaining = 0
+                }
+                else -> {
+                    chunks.add(maxPerChunk)
+                    remaining -= maxPerChunk
+                }
+            }
+        }
+        return chunks
+    }
+
+    private fun resolvePresetAndQp(config: ExportConfig): Pair<RenderRust.Preset, Int> {
+        val explicitCrf = config.crf?.coerceIn(0, 51)
+        if (explicitCrf != null) {
+            val preset = when {
+                explicitCrf == 0 -> RenderRust.Preset.LOSSLESS
+                explicitCrf <= 18 -> RenderRust.Preset.QUALITY
+                explicitCrf <= 28 -> RenderRust.Preset.FAST
+                else -> RenderRust.Preset.ULTRAFAST
+            }
+            return preset to explicitCrf
+        }
+        val mbps = config.bitrateMbps.coerceIn(2, 60)
+        val qp = when {
+            mbps >= 40 -> 14
+            mbps >= 25 -> 17
+            mbps >= 15 -> 20
+            mbps >= 8 -> 23
+            else -> 27
+        }
+        val preset = when (config.qualityMode) {
+            ExportQualityMode.CQ -> RenderRust.Preset.QUALITY
+            ExportQualityMode.VBR -> RenderRust.Preset.FAST
+            ExportQualityMode.CBR -> RenderRust.Preset.FAST
+        }
+        return preset to qp
+    }
+
+    /**
+     * Converts tightly-packed ARGB_8888 pixels to tightly-packed planar BT.709 limited-range
+     * YUV420p (I420) written directly into [dst] starting at [dstOffset].
+     * Formula matches RenderRust's `rgba_to_yuv420p_bt709` coefficients exactly.
+     */
+    private fun argbToYuv420pBt709(
+        argb: IntArray,
         width: Int,
         height: Int,
-        fps: Int,
-        bitrateBps: Int,
-        includeOptionalHints: Boolean
-    ): MediaFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-        setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-        setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
-        setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-        setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-        if (includeOptionalHints) {
-            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
-                setInteger(MediaFormat.KEY_PRIORITY, 0)
+        dst: ByteArray,
+        dstOffset: Int
+    ) {
+        val ySize = width * height
+        val cw = width / 2
+        val ch = height / 2
+        val uvSize = cw * ch
+        val uBase = dstOffset + ySize
+        val vBase = uBase + uvSize
+
+        // Luma plane
+        var idx = 0
+        for (r in 0 until height) {
+            val rowOff = dstOffset + r * width
+            for (c in 0 until width) {
+                val px = argb[idx++]
+                val rv = (px ushr 16) and 0xFF
+                val gv = (px ushr 8) and 0xFF
+                val bv = px and 0xFF
+                val y = (16 + ((47 * rv + 157 * gv + 16 * bv + 128) shr 8)).coerceIn(16, 235)
+                dst[rowOff + c] = y.toByte()
+            }
+        }
+
+        // Subsampled 4:2:0 chroma planes
+        for (cr in 0 until ch) {
+            val r0 = (cr * 2) * width
+            val r1 = r0 + width
+            val uRow = uBase + cr * cw
+            val vRow = vBase + cr * cw
+            for (cc in 0 until cw) {
+                val c0 = cc * 2
+                val p00 = argb[r0 + c0]
+                val p01 = argb[r0 + c0 + 1]
+                val p10 = argb[r1 + c0]
+                val p11 = argb[r1 + c0 + 1]
+
+                val rv = (((p00 ushr 16) and 0xFF) + ((p01 ushr 16) and 0xFF) +
+                    ((p10 ushr 16) and 0xFF) + ((p11 ushr 16) and 0xFF) + 2) shr 2
+                val gv = (((p00 ushr 8) and 0xFF) + ((p01 ushr 8) and 0xFF) +
+                    ((p10 ushr 8) and 0xFF) + ((p11 ushr 8) and 0xFF) + 2) shr 2
+                val bv = ((p00 and 0xFF) + (p01 and 0xFF) +
+                    (p10 and 0xFF) + (p11 and 0xFF) + 2) shr 2
+
+                val u = (128 + ((-26 * rv - 87 * gv + 112 * bv + 128) shr 8)).coerceIn(16, 240)
+                val v = (128 + ((112 * rv - 102 * gv - 10 * bv + 128) shr 8)).coerceIn(16, 240)
+                dst[uRow + cc] = u.toByte()
+                dst[vRow + cc] = v.toByte()
             }
         }
     }
@@ -144,14 +194,17 @@ object VideoExportEngine {
         context: Context,
         project: VideoProject,
         config: ExportConfig,
+        jobId: String? = null,
+        isCancelled: () -> Boolean = { false },
         onProgress: (ExportState.Rendering) -> Unit
     ): ExportState {
-        // EGL14 contexts are strictly thread-affine; dedicate one thread for the entire encode session.
-        val exportExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "GrainCut-Export") }
+        val exportExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "GrainCut-RenderRust-${jobId?.take(6) ?: "fg"}")
+        }
         val exportDispatcher = exportExecutor.asCoroutineDispatcher()
         return try {
             withContext(exportDispatcher) {
-                exportToMp4Internal(context, project, config, onProgress)
+                exportToMp4Internal(context, project, config, jobId, isCancelled, onProgress)
             }
         } finally {
             exportDispatcher.close()
@@ -163,28 +216,47 @@ object VideoExportEngine {
         context: Context,
         project: VideoProject,
         config: ExportConfig,
+        jobId: String?,
+        isCancelled: () -> Boolean,
         onProgress: (ExportState.Rendering) -> Unit
     ): ExportState {
-        val ratio = project.aspectRatio
-        val shortSide = config.resolution.shortSidePx
-        val rawW = if (ratio.baseW >= ratio.baseH) (shortSide * ratio.baseW / ratio.baseH) else shortSide
-        val rawH = if (ratio.baseH >= ratio.baseW) (shortSide * ratio.baseH / ratio.baseW) else shortSide
+        val (exactW, exactH) = computeExactDimensions(project, config)
         val fps = config.fps.coerceIn(24, 60)
-        val selection = selectAvcEncoder(rawW, rawH, fps)
-        val outW = selection.width
-        val outH = selection.height
         val totalDurationMs = (project.durationMs * config.loopCount.coerceIn(1, 5)).coerceAtLeast(100L)
-        val totalFrames = ((totalDurationMs.toDouble() / 1000.0) * fps).toInt().coerceAtLeast(1)
+        val totalFrames = ((totalDurationMs.toDouble() / 1000.0) * fps).roundToInt().coerceAtLeast(1)
+        val (preset, qp) = resolvePresetAndQp(config)
+        val threads = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
 
         val safeTitle = project.title.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').ifBlank { "graincut" }
-        val fileName = "${safeTitle}_${outW}x${outH}_${fps}fps_${System.currentTimeMillis() % 10000}.mp4"
-        val tempFile = File(context.cacheDir, fileName)
+        val shortUid = (jobId ?: UUID.randomUUID().toString()).replace("-", "").take(8)
+        val fileName = "${safeTitle}_${exactW}x${exactH}_${fps}fps_${System.currentTimeMillis()}_${shortUid}.mp4"
+        val outDir = File(context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir, "GrainCut").apply { mkdirs() }
+        val finalFile = File(outDir, fileName)
+        val mdatTempFile = File(context.cacheDir, "rr_mdat_$shortUid.bin")
+        val chunkTempFile = File(context.cacheDir, "rr_chunk_$shortUid.mp4")
 
-        // Pre-load image/drawable bitmaps at full export resolution and keep one retriever per video layer
+        val frameYuvBytes = exactW * exactH * 3 / 2
+        val chunkSizes = computeChunkSizes(totalFrames, frameYuvBytes)
+
+        jobId?.let { id ->
+            ExportJobManager.update(context, id) {
+                it.copy(
+                    status = ExportJobStatus.RENDERING,
+                    width = exactW,
+                    height = exactH,
+                    fps = fps,
+                    totalFrames = totalFrames,
+                    displayName = fileName,
+                    outputPath = finalFile.absolutePath
+                )
+            }
+        }
+
+        // Pre-load image/drawable bitmaps & one persistent retriever per video layer
         val bitmapMap = mutableMapOf<String, Bitmap?>()
         val videoRetrievers = mutableMapOf<String, MediaMetadataRetriever>()
         val videoBuckets = mutableMapOf<String, Long>()
-        val maxImageDim = maxOf(outW, outH)
+        val maxImageDim = maxOf(exactW, exactH)
 
         project.layers.forEach { layer ->
             if (layer.type == LayerType.VIDEO && layer.mediaUri != null) {
@@ -207,48 +279,15 @@ object VideoExportEngine {
             }
         }
 
-        var codec: MediaCodec? = null
-        var muxer: MediaMuxer? = null
-        var muxerStarted = false
-        var trackIndex = -1
-        var inputSurface: Surface? = null
-        var eglRenderer: EglBitmapSurfaceRenderer? = null
         var frameBitmap: Bitmap? = null
-        var lastWrittenPtsUs = -1L
+        var stitcher: RenderRustMp4Stitcher.StreamBuilder? = null
 
         return try {
-            val bitrateBps = config.bitrateMbps.coerceIn(2, 40) * 1_000_000
-            val createdCodec = if (selection.codecName != null) {
-                runCatching { MediaCodec.createByCodecName(selection.codecName) }.getOrNull()
-                    ?: MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            } else {
-                MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            // Confirm native RenderRust library loads cleanly (pure Rust SW encoder, zero MediaCodec)
+            val rrVersion = runCatching { RenderRust.version() }.getOrElse { err ->
+                throw IllegalStateException("RenderRust native library unavailable on this device ABI (${Build.SUPPORTED_ABIS.joinToString()}): ${err.message}", err)
             }
-            codec = createdCodec
-
-            // Try configuring with full VBR + operating-rate hints; if rejected by a strict codec,
-            // retry with mandatory keys only at the EXACT same resolution and fps (never downscale!).
-            try {
-                createdCodec.configure(
-                    buildFormat(outW, outH, fps, bitrateBps, includeOptionalHints = true),
-                    null, null, MediaCodec.CONFIGURE_FLAG_ENCODE
-                )
-            } catch (_: Exception) {
-                createdCodec.reset()
-                createdCodec.configure(
-                    buildFormat(outW, outH, fps, bitrateBps, includeOptionalHints = false),
-                    null, null, MediaCodec.CONFIGURE_FLAG_ENCODE
-                )
-            }
-
-            inputSurface = createdCodec.createInputSurface()
-            eglRenderer = EglBitmapSurfaceRenderer(inputSurface!!, outW, outH)
-            createdCodec.start()
-
-            muxer = MediaMuxer(tempFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            val bufferInfo = MediaCodec.BufferInfo()
-            frameBitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-            val frameCanvas = Canvas(frameBitmap!!)
+            Log.i(TAG, "Starting RenderRust v$rrVersion export: ${exactW}x${exactH}@${fps}fps preset=$preset qp=$qp chunks=${chunkSizes.size} threads=$threads")
 
             val effectiveProject = if (config.includeGrainOverlay) project
             else project.copy(
@@ -258,138 +297,197 @@ object VideoExportEngine {
                 }
             )
 
-            // Match video layer sampling to output fps (smooth 60fps source motion)
             val frameStepMs = (1000L / fps.toLong()).coerceAtLeast(16L)
-            val minPtsStepUs = (1_000_000L / fps.toLong()).coerceAtLeast(1L)
+            frameBitmap = Bitmap.createBitmap(exactW, exactH, Bitmap.Config.ARGB_8888)
+            val frameCanvas = Canvas(frameBitmap!!)
+            val argbBuffer = IntArray(exactW * exactH)
 
-            for (frameIdx in 0 until totalFrames) {
-                // Exact constant-frame-rate presentation timestamp in nanoseconds
-                val ptsNs = (frameIdx.toLong() * 1_000_000_000L) / fps.toLong()
-                val timeMs = ((frameIdx.toLong() * 1000L) / fps.toLong()) % project.durationMs.coerceAtLeast(1L)
+            val maxChunkFrames = chunkSizes.maxOrNull() ?: 1
+            val chunkYuvBuffer = ByteArray(maxChunkFrames * frameYuvBytes)
+            stitcher = RenderRustMp4Stitcher.StreamBuilder(mdatTempFile, exactW, exactH, fps)
 
-                // Update each active video layer using its persistent retriever at exact frame cadence
-                project.layers.forEach { layer ->
-                    if (layer.type == LayerType.VIDEO && layer.mediaUri != null) {
-                        val retriever = videoRetrievers[layer.id] ?: return@forEach
-                        val localMs = (timeMs - layer.startMs).coerceIn(0L, layer.durationMs)
-                        val bucket = localMs / frameStepMs
-                        if (videoBuckets[layer.id] != bucket) {
-                            videoBuckets[layer.id] = bucket
-                            extractVideoFrame(retriever, localMs)?.let { fresh ->
-                                val old = bitmapMap[layer.id]
-                                bitmapMap[layer.id] = fresh
-                                if (old != null && old !== fresh && !old.isRecycled) old.recycle()
+            var globalFrameIdx = 0
+
+            for ((chunkIdx, chunkLen) in chunkSizes.withIndex()) {
+                if (isCancelled()) throw InterruptedException("Export cancelled")
+
+                // 1) Render & convert each frame in this chunk to BT.709 YUV420p
+                for (localIdx in 0 until chunkLen) {
+                    if (isCancelled()) throw InterruptedException("Export cancelled")
+
+                    val timeMs = ((globalFrameIdx.toLong() * 1000L) / fps.toLong()) % project.durationMs.coerceAtLeast(1L)
+
+                    project.layers.forEach { layer ->
+                        if (layer.type == LayerType.VIDEO && layer.mediaUri != null) {
+                            val retriever = videoRetrievers[layer.id] ?: return@forEach
+                            val localMs = (timeMs - layer.startMs).coerceIn(0L, layer.durationMs)
+                            val bucket = localMs / frameStepMs
+                            if (videoBuckets[layer.id] != bucket) {
+                                videoBuckets[layer.id] = bucket
+                                extractVideoFrame(retriever, localMs)?.let { fresh ->
+                                    val old = bitmapMap[layer.id]
+                                    bitmapMap[layer.id] = fresh
+                                    if (old != null && old !== fresh && !old.isRecycled) old.recycle()
+                                }
+                            }
+                        }
+                    }
+
+                    frameBitmap!!.eraseColor(Color.BLACK)
+                    FrameRenderer.renderProjectFrame(
+                        canvas = frameCanvas,
+                        width = exactW.toFloat(),
+                        height = exactH.toFloat(),
+                        project = effectiveProject,
+                        timeMs = timeMs,
+                        bitmapLookup = { layer -> bitmapMap[layer.id] },
+                        highQualityExport = true
+                    )
+
+                    frameBitmap!!.getPixels(argbBuffer, 0, exactW, 0, 0, exactW, exactH)
+                    argbToYuv420pBt709(
+                        argb = argbBuffer,
+                        width = exactW,
+                        height = exactH,
+                        dst = chunkYuvBuffer,
+                        dstOffset = localIdx * frameYuvBytes
+                    )
+
+                    globalFrameIdx++
+
+                    if (globalFrameIdx % 4 == 0 || localIdx == chunkLen - 1) {
+                        val prog = (globalFrameIdx.toFloat() / totalFrames.toFloat()) * 0.92f
+                        onProgress(
+                            ExportState.Rendering(
+                                progress = prog,
+                                frame = globalFrameIdx,
+                                totalFrames = totalFrames,
+                                status = "RenderRust ${exactW}×${exactH} @ ${fps}fps · Chunk ${chunkIdx + 1}/${chunkSizes.size}"
+                            )
+                        )
+                        jobId?.let { id ->
+                            ExportJobManager.update(context, id) {
+                                it.copy(
+                                    status = ExportJobStatus.RENDERING,
+                                    progress = prog,
+                                    framesRendered = globalFrameIdx,
+                                    totalFrames = totalFrames
+                                )
                             }
                         }
                     }
                 }
 
-                frameBitmap!!.eraseColor(Color.BLACK)
-                FrameRenderer.renderProjectFrame(
-                    canvas = frameCanvas,
-                    width = outW.toFloat(),
-                    height = outH.toFloat(),
-                    project = effectiveProject,
-                    timeMs = timeMs,
-                    bitmapLookup = { layer -> bitmapMap[layer.id] },
-                    highQualityExport = true
+                if (isCancelled()) throw InterruptedException("Export cancelled")
+
+                // 2) Encode closed GOP chunk via pure-Rust RenderRust SW H.264 encoder (no MediaCodec!)
+                val exactChunkBytes = chunkLen * frameYuvBytes
+                val payload = if (exactChunkBytes == chunkYuvBuffer.size) {
+                    chunkYuvBuffer
+                } else {
+                    chunkYuvBuffer.copyOfRange(0, exactChunkBytes)
+                }
+
+                if (chunkTempFile.exists()) chunkTempFile.delete()
+                val encodeResult = RenderRust.encodeYuv420p(
+                    yuvData = payload,
+                    outFile = chunkTempFile,
+                    options = RenderRust.Options(
+                        width = exactW,
+                        height = exactH,
+                        fps = fps,
+                        qp = qp,
+                        gopSize = chunkLen.coerceAtLeast(1),
+                        preset = preset,
+                        engine = RenderRust.Engine.RUST_SW,
+                        threads = threads
+                    )
                 )
+                encodeResult.getOrElse { err ->
+                    throw IllegalStateException("RenderRust chunk ${chunkIdx + 1}/${chunkSizes.size} encode failed: ${err.message}", err)
+                }
 
-                // Upload rendered bitmap & submit frame with EXACT synthetic CFR timestamp
-                eglRenderer!!.drawBitmapWithTimestamp(frameBitmap!!, ptsNs)
+                stitcher.appendChunk(chunkTempFile)
+                chunkTempFile.delete()
+            }
 
-                val result = drainEncoder(
-                    codec = createdCodec,
-                    muxer = muxer,
-                    bufferInfo = bufferInfo,
-                    endOfStream = false,
-                    currentTrackIndex = trackIndex,
-                    currentlyStarted = muxerStarted,
-                    lastPtsUs = lastWrittenPtsUs,
-                    minPtsStepUs = minPtsStepUs
+            // 3) Finalize single faststart MP4 (`moov` before `mdat`)
+            jobId?.let { id ->
+                ExportJobManager.update(context, id) {
+                    it.copy(status = ExportJobStatus.FINALIZING, progress = 0.96f, framesRendered = totalFrames)
+                }
+            }
+            onProgress(
+                ExportState.Rendering(
+                    progress = 0.96f,
+                    frame = totalFrames,
+                    totalFrames = totalFrames,
+                    status = "Finalizing faststart MP4…"
                 )
-                trackIndex = result.trackIndex
-                muxerStarted = result.started
-                lastWrittenPtsUs = result.lastPtsUs
+            )
 
-                if (frameIdx % 4 == 0 || frameIdx == totalFrames - 1) {
-                    onProgress(
-                        ExportState.Rendering(
-                            progress = (frameIdx + 1).toFloat() / totalFrames.toFloat(),
-                            frame = frameIdx + 1,
-                            totalFrames = totalFrames,
-                            status = "Encoding ${outW}×${outH} @ ${fps}fps CFR"
-                        )
+            stitcher.finalizeFaststart(finalFile)
+            val encodedFrames = stitcher.totalSamples()
+            stitcher = null
+
+            val sizeBytes = finalFile.length()
+            val savedUri = runCatching {
+                saveMp4ToMediaStore(context, finalFile, fileName, exactW, exactH, totalDurationMs)
+            }.getOrDefault(Uri.fromFile(finalFile).toString())
+
+            jobId?.let { id ->
+                ExportJobManager.update(context, id) {
+                    it.copy(
+                        status = ExportJobStatus.DONE,
+                        progress = 1f,
+                        framesRendered = encodedFrames,
+                        totalFrames = totalFrames,
+                        width = exactW,
+                        height = exactH,
+                        fps = fps,
+                        outputPath = finalFile.absolutePath,
+                        mediaStoreUri = savedUri,
+                        displayName = fileName,
+                        sizeBytes = sizeBytes,
+                        errorMessage = null,
+                        completedAtMs = System.currentTimeMillis()
                     )
                 }
             }
 
-            createdCodec.signalEndOfInputStream()
-            val eosResult = drainEncoder(
-                codec = createdCodec,
-                muxer = muxer,
-                bufferInfo = bufferInfo,
-                endOfStream = true,
-                currentTrackIndex = trackIndex,
-                currentlyStarted = muxerStarted,
-                lastPtsUs = lastWrittenPtsUs,
-                minPtsStepUs = minPtsStepUs
-            )
-            trackIndex = eosResult.trackIndex
-            muxerStarted = eosResult.started
-            lastWrittenPtsUs = eosResult.lastPtsUs
-
-            val outFmt = runCatching { createdCodec.outputFormat }.getOrNull()
-            val verifiedW = outFmt?.takeIf { it.containsKey(MediaFormat.KEY_WIDTH) }?.getInteger(MediaFormat.KEY_WIDTH) ?: outW
-            val verifiedH = outFmt?.takeIf { it.containsKey(MediaFormat.KEY_HEIGHT) }?.getInteger(MediaFormat.KEY_HEIGHT) ?: outH
-
-            if (muxerStarted) {
-                muxer.stop()
-            } else {
-                throw IllegalStateException("Encoder produced no video track for ${outW}×${outH} @ ${fps}fps")
-            }
-            muxer.release()
-            muxer = null
-            createdCodec.stop()
-            createdCodec.release()
-            codec = null
-            eglRenderer?.release()
-            eglRenderer = null
-            inputSurface?.release()
-            inputSurface = null
-
-            val savedUri = saveMp4ToMediaStore(
-                context = context,
-                source = tempFile,
-                displayName = fileName,
-                width = verifiedW,
-                height = verifiedH,
-                durationMs = totalDurationMs
-            )
-            val sizeBytes = tempFile.length()
-            tempFile.delete()
             ExportState.Completed(
                 uriString = savedUri,
                 displayName = fileName,
                 sizeBytes = sizeBytes,
-                width = verifiedW,
-                height = verifiedH,
-                fps = fps
+                width = exactW,
+                height = exactH,
+                fps = fps,
+                outputPath = finalFile.absolutePath
             )
-        } catch (e: Exception) {
-            Log.e(TAG, "MP4 export failed at ${outW}x${outH} @ ${fps}fps", e)
-            ExportState.Failed(
-                "Could not export ${outW}×${outH} @ ${fps}fps: ${e.localizedMessage ?: "encoder rejected format"}"
-            )
+        } catch (e: InterruptedException) {
+            Log.i(TAG, "RenderRust MP4 export cancelled: $jobId")
+            jobId?.let { id ->
+                ExportJobManager.update(context, id) {
+                    it.copy(status = ExportJobStatus.CANCELLED, errorMessage = "Export cancelled")
+                }
+            }
+            ExportState.Failed("Export cancelled")
+        } catch (e: Throwable) {
+            Log.e(TAG, "RenderRust MP4 export failed at ${exactW}x${exactH} @ ${fps}fps", e)
+            val msg = "RenderRust could not export ${exactW}×${exactH} @ ${fps}fps: ${e.localizedMessage ?: e::class.simpleName}"
+            jobId?.let { id ->
+                ExportJobManager.update(context, id) {
+                    it.copy(status = ExportJobStatus.FAILED, errorMessage = msg)
+                }
+            }
+            ExportState.Failed(msg)
         } finally {
+            runCatching { stitcher?.close() }
             runCatching { frameBitmap?.recycle() }
-            runCatching { eglRenderer?.release() }
-            runCatching { inputSurface?.release() }
-            runCatching { codec?.stop(); codec?.release() }
-            runCatching { if (muxerStarted) muxer?.stop(); muxer?.release() }
             videoRetrievers.values.forEach { r -> runCatching { r.release() } }
             bitmapMap.values.forEach { bmp -> runCatching { if (bmp != null && !bmp.isRecycled) bmp.recycle() } }
-            if (tempFile.exists()) tempFile.delete()
+            if (chunkTempFile.exists()) chunkTempFile.delete()
+            if (mdatTempFile.exists()) mdatTempFile.delete()
         }
     }
 
@@ -400,72 +498,6 @@ object VideoExportEngine {
         }.getOrNull() ?: runCatching {
             retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
         }.getOrNull()
-    }
-
-    private data class DrainResult(
-        val trackIndex: Int,
-        val started: Boolean,
-        val lastPtsUs: Long
-    )
-
-    private fun drainEncoder(
-        codec: MediaCodec,
-        muxer: MediaMuxer,
-        bufferInfo: MediaCodec.BufferInfo,
-        endOfStream: Boolean,
-        currentTrackIndex: Int,
-        currentlyStarted: Boolean,
-        lastPtsUs: Long,
-        minPtsStepUs: Long
-    ): DrainResult {
-        var muxerTrack = currentTrackIndex
-        var started = currentlyStarted
-        var lastPts = lastPtsUs
-        var tryAgainCount = 0
-
-        while (true) {
-            val timeoutUs = if (endOfStream) 10_000L else 0L
-            val status = codec.dequeueOutputBuffer(bufferInfo, timeoutUs)
-            when {
-                status == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                    if (!endOfStream) break
-                    tryAgainCount++
-                    if (tryAgainCount > 200) break
-                }
-                status == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                    if (!started) {
-                        muxerTrack = muxer.addTrack(codec.outputFormat)
-                        muxer.start()
-                        started = true
-                    }
-                }
-                status >= 0 -> {
-                    tryAgainCount = 0
-                    val encodedData = codec.getOutputBuffer(status)
-                    val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                    if (encodedData != null && bufferInfo.size > 0 && !isConfig) {
-                        // Guard strictly monotonic PTS for MediaMuxer stability across OEM encoders
-                        if (lastPts >= 0L) {
-                            if (bufferInfo.presentationTimeUs < lastPts) {
-                                bufferInfo.presentationTimeUs = lastPts + minPtsStepUs
-                            } else if (bufferInfo.presentationTimeUs == lastPts) {
-                                bufferInfo.presentationTimeUs = lastPts + 1L
-                            }
-                        }
-                        lastPts = bufferInfo.presentationTimeUs
-
-                        encodedData.position(bufferInfo.offset)
-                        encodedData.limit(bufferInfo.offset + bufferInfo.size)
-                        if (started && muxerTrack >= 0) {
-                            muxer.writeSampleData(muxerTrack, encodedData, bufferInfo)
-                        }
-                    }
-                    codec.releaseOutputBuffer(status, false)
-                    if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
-                }
-            }
-        }
-        return DrainResult(muxerTrack, started, lastPts)
     }
 
     private fun saveMp4ToMediaStore(
@@ -490,7 +522,7 @@ object VideoExportEngine {
         }
         val resolver = context.contentResolver
         val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
-            ?: return source.toURI().toString()
+            ?: return Uri.fromFile(source).toString()
         resolver.openOutputStream(uri)?.use { out ->
             FileInputStream(source).use { inp -> inp.copyTo(out) }
         }
@@ -500,202 +532,5 @@ object VideoExportEngine {
             resolver.update(uri, values, null, null)
         }
         return uri.toString()
-    }
-}
-
-/**
- * Minimal EGL14 + OpenGL ES 2.0 textured-quad renderer bound to MediaCodec's input Surface.
- * Calling EGLExt.eglPresentationTimeANDROID guarantees exact CFR timestamps per frame.
- */
-private class EglBitmapSurfaceRenderer(
-    surface: Surface,
-    private val width: Int,
-    private val height: Int
-) {
-    private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
-    private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
-    private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
-    private var program = 0
-    private var textureId = 0
-    private var textureAllocated = false
-    private var aPositionLoc = 0
-    private var aTexCoordLoc = 0
-    private var uTextureLoc = 0
-
-    private val vertexBuffer: FloatBuffer
-    private val texCoordBuffer: FloatBuffer
-
-    init {
-        val vertices = floatArrayOf(
-            -1f, -1f,
-             1f, -1f,
-            -1f,  1f,
-             1f,  1f
-        )
-        // Flip Y because Bitmap origin is top-left while GL texture origin is bottom-left.
-        val texCoords = floatArrayOf(
-            0f, 1f,
-            1f, 1f,
-            0f, 0f,
-            1f, 0f
-        )
-        vertexBuffer = ByteBuffer.allocateDirect(vertices.size * 4)
-            .order(ByteOrder.nativeOrder()).asFloatBuffer().apply { put(vertices); position(0) }
-        texCoordBuffer = ByteBuffer.allocateDirect(texCoords.size * 4)
-            .order(ByteOrder.nativeOrder()).asFloatBuffer().apply { put(texCoords); position(0) }
-
-        setupEgl(surface)
-        setupGl()
-    }
-
-    private fun setupEgl(surface: Surface) {
-        eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-        if (eglDisplay === EGL14.EGL_NO_DISPLAY) throw IllegalStateException("Unable to get EGL14 display")
-        val version = IntArray(2)
-        if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) {
-            throw IllegalStateException("Unable to initialize EGL14")
-        }
-
-        val configAttribs = intArrayOf(
-            EGL14.EGL_RED_SIZE, 8,
-            EGL14.EGL_GREEN_SIZE, 8,
-            EGL14.EGL_BLUE_SIZE, 8,
-            EGL14.EGL_ALPHA_SIZE, 8,
-            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-            EGL_RECORDABLE_ANDROID, 1,
-            EGL14.EGL_NONE
-        )
-        val configs = arrayOfNulls<EGLConfig>(1)
-        val numConfigs = IntArray(1)
-        if (!EGL14.eglChooseConfig(eglDisplay, configAttribs, 0, configs, 0, 1, numConfigs, 0) || numConfigs[0] == 0) {
-            throw IllegalStateException("Unable to find recordable EGL config")
-        }
-
-        val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
-        eglContext = EGL14.eglCreateContext(eglDisplay, configs[0], EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
-        if (eglContext === EGL14.EGL_NO_CONTEXT) throw IllegalStateException("Unable to create EGL context")
-
-        val surfAttribs = intArrayOf(EGL14.EGL_NONE)
-        eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, configs[0], surface, surfAttribs, 0)
-        if (eglSurface === EGL14.EGL_NO_SURFACE) throw IllegalStateException("Unable to create EGL window surface")
-
-        if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
-            throw IllegalStateException("eglMakeCurrent failed")
-        }
-    }
-
-    private fun setupGl() {
-        val vsSrc = """
-            attribute vec2 aPosition;
-            attribute vec2 aTexCoord;
-            varying vec2 vTexCoord;
-            void main() {
-                gl_Position = vec4(aPosition, 0.0, 1.0);
-                vTexCoord = aTexCoord;
-            }
-        """.trimIndent()
-        val fsSrc = """
-            precision mediump float;
-            varying vec2 vTexCoord;
-            uniform sampler2D uTexture;
-            void main() {
-                gl_FragColor = texture2D(uTexture, vTexCoord);
-            }
-        """.trimIndent()
-
-        val vs = compileShader(GLES20.GL_VERTEX_SHADER, vsSrc)
-        val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fsSrc)
-        program = GLES20.glCreateProgram().also { p ->
-            GLES20.glAttachShader(p, vs)
-            GLES20.glAttachShader(p, fs)
-            GLES20.glLinkProgram(p)
-            val status = IntArray(1)
-            GLES20.glGetProgramiv(p, GLES20.GL_LINK_STATUS, status, 0)
-            if (status[0] == 0) {
-                val log = GLES20.glGetProgramInfoLog(p)
-                GLES20.glDeleteProgram(p)
-                throw IllegalStateException("GL program link failed: $log")
-            }
-        }
-        GLES20.glDeleteShader(vs)
-        GLES20.glDeleteShader(fs)
-
-        aPositionLoc = GLES20.glGetAttribLocation(program, "aPosition")
-        aTexCoordLoc = GLES20.glGetAttribLocation(program, "aTexCoord")
-        uTextureLoc = GLES20.glGetUniformLocation(program, "uTexture")
-
-        val tex = IntArray(1)
-        GLES20.glGenTextures(1, tex, 0)
-        textureId = tex[0]
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-    }
-
-    private fun compileShader(type: Int, src: String): Int {
-        val shader = GLES20.glCreateShader(type)
-        GLES20.glShaderSource(shader, src)
-        GLES20.glCompileShader(shader)
-        val compiled = IntArray(1)
-        GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, compiled, 0)
-        if (compiled[0] == 0) {
-            val log = GLES20.glGetShaderInfoLog(shader)
-            GLES20.glDeleteShader(shader)
-            throw IllegalStateException("GL shader compile failed: $log")
-        }
-        return shader
-    }
-
-    fun drawBitmapWithTimestamp(bitmap: Bitmap, presentationTimeNs: Long) {
-        GLES20.glViewport(0, 0, width, height)
-        GLES20.glClearColor(0f, 0f, 0f, 1f)
-        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-
-        GLES20.glUseProgram(program)
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
-        if (!textureAllocated) {
-            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
-            textureAllocated = true
-        } else {
-            GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, bitmap)
-        }
-        GLES20.glUniform1i(uTextureLoc, 0)
-
-        GLES20.glEnableVertexAttribArray(aPositionLoc)
-        GLES20.glVertexAttribPointer(aPositionLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
-        GLES20.glEnableVertexAttribArray(aTexCoordLoc)
-        GLES20.glVertexAttribPointer(aTexCoordLoc, 2, GLES20.GL_FLOAT, false, 0, texCoordBuffer)
-
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-
-        GLES20.glDisableVertexAttribArray(aPositionLoc)
-        GLES20.glDisableVertexAttribArray(aTexCoordLoc)
-
-        EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, presentationTimeNs)
-        EGL14.eglSwapBuffers(eglDisplay, eglSurface)
-    }
-
-    fun release() {
-        if (eglDisplay !== EGL14.EGL_NO_DISPLAY) {
-            EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
-            if (textureId != 0) {
-                GLES20.glDeleteTextures(1, intArrayOf(textureId), 0)
-                textureId = 0
-            }
-            if (program != 0) {
-                GLES20.glDeleteProgram(program)
-                program = 0
-            }
-            if (eglSurface !== EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface)
-            if (eglContext !== EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext)
-            EGL14.eglReleaseThread()
-            EGL14.eglTerminate(eglDisplay)
-        }
-        eglDisplay = EGL14.EGL_NO_DISPLAY
-        eglContext = EGL14.EGL_NO_CONTEXT
-        eglSurface = EGL14.EGL_NO_SURFACE
     }
 }

@@ -5,6 +5,7 @@ import com.example.model.McpLogEntry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -12,18 +13,22 @@ import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CopyOnWriteArrayList
 
 private const val TAG = "LocalMcpServer"
 
 /**
- * Real embedded HTTP/1.1 Model Context Protocol (MCP) JSON-RPC 2.0 server.
- * Completely local on-device: NO cloud, NO Firebase, NO built-in AI API calls.
- * The user connects their own external AI Agent (Claude Desktop, Cursor, Python/Rust MCP client, etc.)
- * directly to http://127.0.0.1:<port>/mcp (or LAN IP when bindAllInterfaces is enabled).
+ * Dual-stack embedded HTTP/1.1 Model Context Protocol (MCP) JSON-RPC 2.0 server.
+ *
+ * Explicitly binds BOTH IPv4 (127.0.0.1) and IPv6 ([::1]) on the configured port
+ * (or 0.0.0.0 + :: when bindAllInterfaces is enabled) so any MCP client connecting to
+ * http://127.0.0.1:8765/mcp succeeds immediately. Runs on a dedicated IO SupervisorJob
+ * completely decoupled from UI/render/export threads.
  */
 class LocalMcpServer(
     private val scope: CoroutineScope,
@@ -31,10 +36,12 @@ class LocalMcpServer(
     private val onReadResource: (uri: String) -> JSONObject,
     private val onLog: (McpLogEntry) -> Unit,
     private val onConnectionDelta: (Int) -> Unit,
-    private val onError: (String?) -> Unit
+    private val onError: (String?) -> Unit,
+    private val onBoundAddresses: (List<String>) -> Unit = {}
 ) {
-    private var serverSocket: ServerSocket? = null
-    private var acceptJob: Job? = null
+    private val serverSockets = CopyOnWriteArrayList<ServerSocket>()
+    private val acceptJobs = CopyOnWriteArrayList<Job>()
+    private val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile
     private var authRequired: Boolean = true
@@ -47,56 +54,91 @@ class LocalMcpServer(
         bearerToken = token
     }
 
-    fun isRunning(): Boolean = serverSocket?.isClosed == false
+    fun isRunning(): Boolean = serverSockets.any { !it.isClosed }
+
+    fun getBoundAddresses(): List<String> = serverSockets
+        .filter { !it.isClosed }
+        .map { "${it.inetAddress.hostAddress}:${it.localPort}" }
 
     fun start(port: Int, bindAllInterfaces: Boolean, requireAuth: Boolean, token: String) {
         stop()
         authRequired = requireAuth
         bearerToken = token
-        acceptJob = scope.launch(Dispatchers.IO) {
+
+        // Explicitly bind BOTH IPv4 loopback and IPv6 loopback (or all interfaces)
+        val targets = if (bindAllInterfaces) {
+            listOf("0.0.0.0", "::")
+        } else {
+            listOf("127.0.0.1", "::1")
+        }
+
+        val bound = CopyOnWriteArrayList<String>()
+        var firstError: String? = null
+
+        for (host in targets) {
             try {
-                val bindAddr = if (bindAllInterfaces) {
-                    InetAddress.getByName("0.0.0.0")
-                } else {
-                    InetAddress.getLoopbackAddress()
-                }
-                val socket = ServerSocket(port, 16, bindAddr).apply {
+                val addr = InetAddress.getByName(host)
+                val ss = ServerSocket().apply {
                     reuseAddress = true
-                    soTimeout = 1000
+                    soTimeout = 750
+                    receiveBufferSize = 128 * 1024
+                    bind(InetSocketAddress(addr, port), 64)
                 }
-                serverSocket = socket
-                onError(null)
-                onLog(McpLogEntry(method = "SERVER", detail = "Listening on ${bindAddr.hostAddress}:$port/mcp"))
-                while (isActive && !socket.isClosed) {
-                    val client = try {
-                        socket.accept()
-                    } catch (_: SocketTimeoutException) {
-                        continue
-                    }
-                    scope.launch(Dispatchers.IO) {
-                        handleClient(client)
+                serverSockets.add(ss)
+                val label = if (host.contains(':')) "[$host]:$port" else "$host:$port"
+                bound.add(label)
+                val job = scope.launch(Dispatchers.IO) {
+                    try {
+                        while (isActive && !ss.isClosed) {
+                            val client = try {
+                                ss.accept()
+                            } catch (_: SocketTimeoutException) {
+                                continue
+                            } catch (_: Exception) {
+                                if (ss.isClosed) break
+                                continue
+                            }
+                            clientScope.launch {
+                                handleClient(client)
+                            }
+                        }
+                    } finally {
+                        runCatching { ss.close() }
                     }
                 }
+                acceptJobs.add(job)
             } catch (e: Exception) {
-                Log.e(TAG, "MCP server error", e)
-                onError(e.localizedMessage ?: "Failed to bind port $port")
-                onLog(McpLogEntry(method = "ERROR", detail = e.message ?: "Bind failed", ok = false))
+                Log.w(TAG, "Bind failed for $host:$port (${e.message})")
+                if (firstError == null) firstError = "$host:$port -> ${e.localizedMessage ?: e.message}"
             }
+        }
+
+        if (bound.isEmpty()) {
+            val err = firstError ?: "Failed to bind port $port on IPv4/IPv6"
+            onError(err)
+            onBoundAddresses(emptyList())
+            onLog(McpLogEntry(method = "ERROR", detail = err, ok = false))
+        } else {
+            onError(null)
+            onBoundAddresses(bound.toList())
+            onLog(McpLogEntry(method = "SERVER", detail = "Listening on ${bound.joinToString(" & ")}/mcp"))
         }
     }
 
     fun stop() {
-        acceptJob?.cancel()
-        acceptJob = null
-        runCatching { serverSocket?.close() }
-        serverSocket = null
+        acceptJobs.forEach { it.cancel() }
+        acceptJobs.clear()
+        serverSockets.forEach { runCatching { it.close() } }
+        serverSockets.clear()
+        onBoundAddresses(emptyList())
     }
 
     private suspend fun handleClient(socket: Socket) {
         onConnectionDelta(+1)
         try {
-            socket.soTimeout = 8000
-            val input = BufferedInputStream(socket.getInputStream())
+            socket.tcpNoDelay = true
+            socket.soTimeout = 10_000
+            val input = BufferedInputStream(socket.getInputStream(), 16 * 1024)
             val rawRequest = readHttpRequest(input) ?: return
 
             if (rawRequest.method == "OPTIONS") {
@@ -110,6 +152,7 @@ class LocalMcpServer(
                     put("server", "graincut-mcp")
                     put("protocolVersion", "2025-03-26")
                     put("endpoint", "/mcp")
+                    put("boundAddresses", JSONArray(getBoundAddresses()))
                 }
                 sendHttpResponse(socket, 200, health.toString())
                 return
@@ -182,7 +225,7 @@ class LocalMcpServer(
                         put("protocolVersion", "2025-03-26")
                         put("serverInfo", JSONObject().apply {
                             put("name", "graincut-mcp")
-                            put("version", "1.0.0")
+                            put("version", "2.0.0")
                         })
                         put("capabilities", JSONObject().apply {
                             put("tools", JSONObject().put("listChanged", false))
@@ -196,14 +239,37 @@ class LocalMcpServer(
                 "tools/call" -> {
                     val toolName = params.optString("name")
                     val args = params.optJSONObject("arguments") ?: JSONObject()
-                    val resultPayload = onToolCall(toolName, args)
+                    val unknownErr = McpSchemas.validateNoUnknownArgs(toolName, args)
+                    val resultPayload = if (unknownErr != null) {
+                        JSONObject().put("isError", true).put("message", unknownErr)
+                    } else {
+                        onToolCall(toolName, args)
+                    }
+                    // Support native MCP image content blocks so AI agents can SEE rendered frames directly!
+                    val inlineBase64 = if (resultPayload.has("_imageBase64")) {
+                        resultPayload.remove("_imageBase64") as? String
+                    } else null
+                    val inlineMime = if (resultPayload.has("_imageMimeType")) {
+                        (resultPayload.remove("_imageMimeType") as? String) ?: "image/png"
+                    } else "image/png"
+
+                    val contentArray = JSONArray().apply {
+                        put(JSONObject().apply {
+                            put("type", "text")
+                            put("text", resultPayload.toString())
+                        })
+                        if (!inlineBase64.isNullOrBlank()) {
+                            put(JSONObject().apply {
+                                put("type", "image")
+                                put("data", inlineBase64)
+                                put("mimeType", inlineMime)
+                            })
+                        }
+                    }
                     jsonRpcResult(
                         id,
                         JSONObject().apply {
-                            put("content", JSONArray().put(JSONObject().apply {
-                                put("type", "text")
-                                put("text", resultPayload.toString())
-                            }))
+                            put("content", contentArray)
                             put("isError", resultPayload.optBoolean("isError", false))
                         }
                     )
@@ -280,7 +346,7 @@ class LocalMcpServer(
                 headers[lines[i].substring(0, idx).trim().lowercase()] = lines[i].substring(idx + 1).trim()
             }
         }
-        val contentLength = headers["content-length"]?.toIntOrNull()?.coerceIn(0, 2 * 1024 * 1024) ?: 0
+        val contentLength = headers["content-length"]?.toIntOrNull()?.coerceIn(0, 8 * 1024 * 1024) ?: 0
         val bodyBytes = ByteArray(contentLength)
         var readTotal = 0
         while (readTotal < contentLength) {
@@ -316,92 +382,7 @@ class LocalMcpServer(
     }
 
     companion object {
-        fun buildToolCatalog(): JSONArray = JSONArray().apply {
-            // Project management
-            put(tool("list_projects", "List all saved local projects", emptyList()))
-            put(tool("create_project", "Create and open a blank empty composition with auto-expanding duration", listOf("title", "aspectRatio", "fps")))
-            put(tool("rename_project", "Rename the active project", listOf("title")))
-            put(tool("set_project_settings", "Update active project aspectRatio, fps, or durationMs", listOf("aspectRatio", "fps", "durationMs")))
-            put(tool("get_timeline_state", "Read current composition metadata, playhead time, layer count, keyframe count, and applied effects count", emptyList()))
-
-            // Layers, Shapes & Text
-            put(tool("list_layers", "List all layers with IDs, types, transforms, effects, and keyframes", emptyList()))
-            put(tool("select_layer", "Select a layer by ID", listOf("layerId")))
-            put(tool("add_shape_layer", "Add a custom vector shape layer (ROUNDED_RECT, CIRCLE, TRIANGLE, STAR, POLYGON, RING, CAPSULE, CROSS, DIAMOND, WAVE)", listOf("shapeType", "name", "cornerRadius", "sides")))
-            put(tool("add_text_layer", "Add a text layer to the composition", listOf("text", "name")))
-            put(tool("update_text_content", "Edit the copy of a text layer", listOf("layerId", "text")))
-            put(tool("update_layer_transform", "Update transform properties (positionX, positionY, scale, rotationDeg, opacity)", listOf("layerId", "positionX", "positionY", "scale", "rotationDeg", "opacity")))
-            put(tool("update_layer_timing", "Update layer startMs, durationMs, blendMode, visible, locked, or zIndex", listOf("layerId", "startMs", "durationMs", "blendMode", "visible", "locked", "zIndex")))
-            put(tool("update_layer_shape", "Update shape properties (widthRatio, heightRatio, cornerRadius, strokeWidth, sides, innerRadius, filled, dashEnabled, shadowBlur)", listOf("layerId", "widthRatio", "heightRatio", "cornerRadius", "strokeWidth", "sides", "innerRadius", "filled", "dashEnabled", "shadowBlur")))
-            put(tool("split_layer", "Split the selected or specified layer at playheadMs", listOf("layerId")))
-            put(tool("duplicate_layer", "Duplicate a layer", listOf("layerId")))
-            put(tool("delete_layer", "Delete a layer by ID", listOf("layerId")))
-
-            // 25 AE & Sapphire-Style Effects (Full Control)
-            put(tool("list_available_effects", "List all 25 available AE & Sapphire-style effects with categories and parameter labels", emptyList()))
-            put(tool("list_applied_effects", "List all effects currently applied to master or a specific layer", listOf("target")))
-            put(tool("add_effect", "Apply one of the 25 effects to 'master' or a layerId (e.g. SHAKE, S_SHAKE, DEEP_GLOW, SOFT_GLOW, S_GLOW, S_GLITCH, S_RAYS, S_FLARE, S_WARP_CHROMA, S_HALATION, etc.)", listOf("effectType", "target", "intensity", "paramA", "paramB")))
-            put(tool("update_effect", "Tune intensity, paramA, paramB, or enabled state of an applied effect", listOf("effectId", "target", "intensity", "paramA", "paramB", "enabled")))
-            put(tool("remove_effect", "Remove an applied effect by effectId", listOf("effectId", "target")))
-            put(tool("clear_effects", "Clear all effects from 'master' or a specified layerId", listOf("target")))
-
-            // Keyframes & Speed Curves
-            put(tool("add_keyframe", "Add or replace a keyframe on a layer property at timeMs", listOf("layerId", "property", "timeMs", "value", "easing")))
-            put(tool("remove_keyframe", "Delete a keyframe by layerId and keyframeId", listOf("layerId", "keyframeId")))
-            put(tool("set_speed_curve", "Set Cubic Bezier control points (x1,y1,x2,y2) on a keyframe segment", listOf("layerId", "keyframeId", "x1", "y1", "x2", "y2")))
-            put(tool("seek_playhead", "Move timeline playhead to timeMs", listOf("timeMs")))
-
-            // Color Grading & Gradients
-            put(tool("set_color_grade", "Adjust master color grading (exposure, contrast, highlights, shadows, grain, vignette, saturation, temperature, tint, fade, monochrome)", listOf("exposure", "contrast", "highlights", "shadows", "grain", "vignette", "saturation", "temperature", "tint", "fade", "monochrome")))
-            put(tool("set_gradient", "Configure layer or background gradient (target: 'background' or layerId; mode: SOLID, LINEAR, RADIAL, SWEEP; angleDeg, radiusScale)", listOf("layerId", "mode", "angleDeg", "radiusScale")))
-
-            // Node Workspace
-            put(tool("add_effect_node", "Add a node to the effect graph workspace", listOf("nodeType", "title", "paramValue")))
-            put(tool("update_node", "Update node paramValue or bypassed state", listOf("nodeId", "paramValue", "bypassed")))
-            put(tool("delete_node", "Remove a non-IO node from the graph", listOf("nodeId")))
-            put(tool("connect_nodes", "Toggle wire connection from fromNodeId output to toNodeId input", listOf("fromNodeId", "toNodeId")))
-
-            // Export
-            put(tool("trigger_export", "Start hardware MP4 export (resolution: UHD_4K, QHD_2K, FHD_1080, HD_720, SD_480; fps: 24/30/60)", listOf("resolution", "fps")))
-        }
-
-        private fun tool(name: String, desc: String, props: List<String>) = JSONObject().apply {
-            put("name", name)
-            put("description", desc)
-            put("inputSchema", JSONObject().apply {
-                put("type", "object")
-                put("properties", JSONObject().apply {
-                    props.forEach { key -> put(key, JSONObject().put("description", "Parameter $key")) }
-                })
-            })
-        }
-
-        private fun buildResourceCatalog(): JSONArray = JSONArray().apply {
-            put(JSONObject().apply {
-                put("uri", "graincut://project/state")
-                put("name", "Active Project State")
-                put("mimeType", "application/json")
-            })
-            put(JSONObject().apply {
-                put("uri", "graincut://effects/catalog")
-                put("name", "25 AE & Sapphire Effects Catalog")
-                put("mimeType", "application/json")
-            })
-            put(JSONObject().apply {
-                put("uri", "graincut://effects/applied")
-                put("name", "Applied Master & Layer Effects")
-                put("mimeType", "application/json")
-            })
-            put(JSONObject().apply {
-                put("uri", "graincut://timeline/keyframes")
-                put("name", "All Layer Keyframes & Speed Curves")
-                put("mimeType", "application/json")
-            })
-            put(JSONObject().apply {
-                put("uri", "graincut://nodes/graph")
-                put("name", "Effect Node Graph")
-                put("mimeType", "application/json")
-            })
-        }
+        fun buildToolCatalog(): JSONArray = McpSchemas.buildToolCatalog()
+        fun buildResourceCatalog(): JSONArray = McpSchemas.buildResourceCatalog()
     }
 }

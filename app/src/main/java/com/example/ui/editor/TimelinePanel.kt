@@ -78,11 +78,13 @@ fun TimelinePanel(
     onToggleVisibility: (String) -> Unit,
     onToggleLock: (String) -> Unit,
     onOpenSpeedGraph: () -> Unit,
+    waveforms: Map<String, FloatArray> = emptyMap(),
     onImportClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val haptic = LocalHapticFeedback.current
     var zoom by remember { mutableFloatStateOf(1.1f) }
+    var showWaveforms by remember { mutableStateOf(true) }
     val hScroll = rememberScrollState()
     val vScroll = rememberScrollState()
     val density = LocalDensity.current
@@ -165,6 +167,20 @@ fun TimelinePanel(
                 overflow = TextOverflow.Ellipsis
             )
             Spacer(Modifier.weight(1f))
+            IconButton(
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    showWaveforms = !showWaveforms
+                },
+                modifier = Modifier.testTag("timeline_wave_toggle")
+            ) {
+                Icon(
+                    Icons.Rounded.GraphicEq,
+                    contentDescription = if (showWaveforms) "Hide audio waveforms" else "Show audio waveforms",
+                    tint = if (showWaveforms) AlabasterInk else PewterMuted,
+                    modifier = Modifier.size(19.dp)
+                )
+            }
             IconButton(
                 onClick = onToggleLoop,
                 modifier = Modifier.testTag("timeline_loop_button")
@@ -642,6 +658,15 @@ fun TimelinePanel(
                                 val isSel = layer.id == selectedLayerId
                                 val startX = (layer.startMs / 1000f) * dpPerSecond
                                 val barW = ((layer.durationMs / 1000f) * dpPerSecond).coerceAtLeast(32f)
+                                val layerPeaks = if (showWaveforms && (layer.type == LayerType.AUDIO || layer.type == LayerType.VIDEO)) {
+                                    layer.mediaUri?.let { waveforms[it] }
+                                } else null
+                                val hasWave = layerPeaks != null && layerPeaks.isNotEmpty()
+                                val barHeightDp = if (hasWave) 36.dp else 32.dp
+                                val barTopDp = if (hasWave) 6.dp else 8.dp
+                                val playheadFraction = if (layer.durationMs > 0L) {
+                                    ((playheadMs - layer.startMs).toFloat() / layer.durationMs.toFloat()).coerceIn(0f, 1f)
+                                } else 0f
 
                                 Box(
                                     modifier = Modifier
@@ -652,9 +677,9 @@ fun TimelinePanel(
                                 ) {
                                     Box(
                                         modifier = Modifier
-                                            .offset(x = startX.dp, y = 8.dp)
+                                            .offset(x = startX.dp, y = barTopDp)
                                             .width(barW.dp)
-                                            .height(32.dp)
+                                            .height(barHeightDp)
                                             .clip(RoundedCornerShape(7.dp))
                                             .background(if (isSel) BrushedSlate else DarkroomSurface)
                                             .border(
@@ -663,6 +688,17 @@ fun TimelinePanel(
                                                 shape = RoundedCornerShape(7.dp)
                                             )
                                     ) {
+                                        if (hasWave && layerPeaks != null) {
+                                            AudioWaveformOverlay(
+                                                peaks = layerPeaks,
+                                                playheadFraction = playheadFraction,
+                                                isAudioOnly = layer.type == LayerType.AUDIO,
+                                                isSelected = isSel,
+                                                modifier = Modifier
+                                                    .matchParentSize()
+                                                    .padding(horizontal = 2.dp, vertical = 3.dp)
+                                            )
+                                        }
                                         Text(
                                             text = layer.name,
                                             style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
@@ -670,8 +706,19 @@ fun TimelinePanel(
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier
-                                                .align(Alignment.CenterStart)
-                                                .padding(horizontal = 8.dp)
+                                                .align(if (hasWave) Alignment.TopStart else Alignment.CenterStart)
+                                                .padding(
+                                                    horizontal = 6.dp,
+                                                    vertical = if (hasWave) 2.dp else 0.dp
+                                                )
+                                                .then(
+                                                    if (hasWave) {
+                                                        Modifier
+                                                            .clip(RoundedCornerShape(4.dp))
+                                                            .background(ObsidianCharcoal.copy(alpha = 0.72f))
+                                                            .padding(horizontal = 4.dp, vertical = 1.dp)
+                                                    } else Modifier
+                                                )
                                         )
                                     }
 
@@ -766,4 +813,60 @@ private fun formatPropVal(prop: AnimatableProperty, v: Float): String = when (pr
     AnimatableProperty.CORNER_RADIUS -> "${(v * 100).toInt()}%"
     AnimatableProperty.SCALE -> "${"%.2f".format(v)}x"
     else -> "%.2f".format(v)
+}
+
+@Composable
+private fun AudioWaveformOverlay(
+    peaks: FloatArray,
+    playheadFraction: Float,
+    isAudioOnly: Boolean,
+    isSelected: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        if (w <= 4f || h <= 4f || peaks.isEmpty()) return@Canvas
+
+        val centerY = h * 0.5f
+        val maxHalfH = h * 0.46f
+
+        // Subtle zero-crossing baseline for precise cut/caption alignment
+        drawLine(
+            color = HairlineInk.copy(alpha = 0.55f),
+            start = Offset(0f, centerY),
+            end = Offset(w, centerY),
+            strokeWidth = 0.8.dp.toPx()
+        )
+
+        val barPitch = 3.2.dp.toPx().coerceAtLeast(2.5f)
+        val barStroke = (barPitch * 0.58f).coerceAtLeast(1.4f)
+        val barCount = (w / barPitch).toInt().coerceIn(8, 520)
+
+        val activeAlpha = when {
+            isAudioOnly && isSelected -> 0.92f
+            isAudioOnly -> 0.78f
+            isSelected -> 0.62f
+            else -> 0.42f
+        }
+        val inactiveAlpha = activeAlpha * 0.52f
+        val playedColor = AlabasterInk.copy(alpha = activeAlpha)
+        val unplayedColor = SilverChalk.copy(alpha = inactiveAlpha)
+
+        for (i in 0 until barCount) {
+            val u = if (barCount > 1) i.toFloat() / (barCount - 1) else 0f
+            val peakIdx = (u * (peaks.size - 1)).toInt().coerceIn(0, peaks.size - 1)
+            val amp = peaks[peakIdx].coerceIn(0f, 1f)
+            val halfBar = (amp * maxHalfH).coerceAtLeast(1.1.dp.toPx() * 0.5f)
+            val x = u * w
+            val barColor = if (u <= playheadFraction) playedColor else unplayedColor
+            drawLine(
+                color = barColor,
+                start = Offset(x, centerY - halfBar),
+                end = Offset(x, centerY + halfBar),
+                strokeWidth = barStroke,
+                cap = androidx.compose.ui.graphics.StrokeCap.Round
+            )
+        }
+    }
 }

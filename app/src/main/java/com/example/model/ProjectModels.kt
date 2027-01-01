@@ -52,6 +52,29 @@ enum class EasingType(val label: String) {
     HOLD("Hold")
 }
 
+enum class ColorInterpolation(val label: String) {
+    RGB("RGB"),
+    HSV("HSV")
+}
+
+enum class GradeAnimProperty(val minValue: Float, val maxValue: Float) {
+    EXPOSURE(-1f, 1f),
+    CONTRAST(0.2f, 2.4f),
+    HIGHLIGHTS(-1f, 1f),
+    SHADOWS(-1f, 1f),
+    SATURATION(0f, 2.5f),
+    VIBRANCE(-1f, 1f),
+    TEMPERATURE(-1f, 1f),
+    TINT(-1f, 1f),
+    FADE(0f, 0.8f),
+    GRAIN(0f, 1f),
+    VIGNETTE(0f, 1f),
+    LIFT(-0.5f, 0.5f),
+    GAMMA(0.25f, 2.5f),
+    GAIN(0.25f, 2.5f),
+    SPLIT_TONE_BALANCE(0f, 1f)
+}
+
 @Immutable
 data class BezierCurve(
     val x1: Float = 0.25f,
@@ -67,6 +90,38 @@ data class Keyframe(
     val timeMs: Long,
     val value: Float,
     val easing: EasingType = EasingType.BEZIER,
+    val curve: BezierCurve = BezierCurve(0.22f, 1f, 0.36f, 1f)
+)
+
+/**
+ * Animates a color value over time on gradient stops, stroke, shadow, text,
+ * background gradient stops, or split-tone colors.
+ * target examples:
+ *  - "gradient_stop:0", "gradient_stop:1", ...
+ *  - "stroke_color"
+ *  - "shadow_color"
+ *  - "text_color"
+ *  - "shadow_tint" (project-level split tone)
+ *  - "highlight_tint" (project-level split tone)
+ */
+@Immutable
+data class ColorKeyframe(
+    val id: String = UUID.randomUUID().toString(),
+    val target: String,
+    val timeMs: Long,
+    val colorArgb: Long,
+    val easing: EasingType = EasingType.LINEAR,
+    val curve: BezierCurve = BezierCurve(0.22f, 1f, 0.36f, 1f),
+    val interpolation: ColorInterpolation = ColorInterpolation.RGB
+)
+
+@Immutable
+data class GradeKeyframe(
+    val id: String = UUID.randomUUID().toString(),
+    val property: GradeAnimProperty,
+    val timeMs: Long,
+    val value: Float,
+    val easing: EasingType = EasingType.LINEAR,
     val curve: BezierCurve = BezierCurve(0.22f, 1f, 0.36f, 1f)
 )
 
@@ -90,6 +145,8 @@ data class GradientConfig(
     val centerX: Float = 0.5f,
     val centerY: Float = 0.5f,
     val radiusScale: Float = 0.85f,
+    val sweepStartDeg: Float = 0f,
+    val sweepEndDeg: Float = 360f,
     val stops: List<GradientStop> = listOf(
         GradientStop(0f, 0xFFECEBE6),
         GradientStop(0.5f, 0xFF7D7D78),
@@ -100,16 +157,24 @@ data class GradientConfig(
 @Immutable
 data class ColorGrade(
     val exposure: Float = 0f,      // -1..1
-    val contrast: Float = 1.0f,    // 0.2..2.0
+    val contrast: Float = 1.0f,    // 0.2..2.4
     val highlights: Float = 0f,    // -1..1
     val shadows: Float = 0f,       // -1..1
-    val saturation: Float = 1.0f,  // 0..2 (0 = pure mono)
+    val saturation: Float = 1.0f,  // 0..2.5 (0 = pure monochrome)
+    val vibrance: Float = 0f,      // -1..1
     val temperature: Float = 0f,   // -1 cool .. +1 warm
     val tint: Float = 0f,          // -1 green .. +1 magenta
     val grain: Float = 0f,         // 0..1
     val vignette: Float = 0f,      // 0..1
-    val fade: Float = 0f,          // 0..0.5
-    val monochrome: Boolean = false
+    val fade: Float = 0f,          // 0..0.8
+    val monochrome: Boolean = false,
+    val lift: Float = 0f,          // -0.5..0.5
+    val gamma: Float = 1.0f,       // 0.25..2.5
+    val gain: Float = 1.0f,        // 0.25..2.5
+    val shadowTintArgb: Long = 0xFF808080,
+    val highlightTintArgb: Long = 0xFF808080,
+    val splitToneBalance: Float = 0f, // 0 = off .. 1 = full
+    val lutPreset: String? = null
 )
 
 @Immutable
@@ -118,13 +183,36 @@ data class ShapeProperties(
     val sides: Int = 5,
     val innerRadius: Float = 0.45f,    // 0.15..0.9 for star/ring
     val cornerRadius: Float = 0.22f,   // 0..1
-    val strokeWidth: Float = 3f,       // 0..24dp
+    val strokeWidth: Float = 3f,       // 0..36dp
     val strokeColorArgb: Long = 0xFFECEBE6,
     val dashEnabled: Boolean = false,
+    val dashLength: Float = 18f,
+    val dashGap: Float = 12f,
     val filled: Boolean = true,
     val shadowBlur: Float = 18f,       // 0..48
+    val shadowColorArgb: Long = 0x99ECEBE6,
     val widthRatio: Float = 0.42f,     // relative to canvas min dim
     val heightRatio: Float = 0.42f
+)
+
+enum class TextAlignOption(val label: String) {
+    LEFT("Left"),
+    CENTER("Center"),
+    RIGHT("Right")
+}
+
+@Immutable
+data class TextProperties(
+    val fontFamily: String = "sans",   // sans, serif, mono, condensed
+    val sizeScale: Float = 1.0f,       // 0.3..3.0
+    val colorArgb: Long? = null,       // null falls back to layer.accentTone
+    val letterSpacing: Float = 0.08f,  // -0.1..1.0 em
+    val alignment: TextAlignOption = TextAlignOption.CENTER,
+    val bold: Boolean = true,
+    val italic: Boolean = false,
+    val outlineWidth: Float = 0f,      // 0..16
+    val outlineColorArgb: Long = 0xD70A0A0C,
+    val useGradient: Boolean = false
 )
 
 enum class LayerBlendMode(val label: String) {
@@ -157,8 +245,10 @@ data class EditorLayer(
     val opacity: Float = 1f,
     val blendMode: LayerBlendMode = LayerBlendMode.NORMAL,
     val shape: ShapeProperties = ShapeProperties(),
+    val textStyle: TextProperties = TextProperties(),
     val gradient: GradientConfig = GradientConfig(),
     val keyframes: List<Keyframe> = emptyList(),
+    val colorKeyframes: List<ColorKeyframe> = emptyList(),
     val effects: List<AppliedEffect> = emptyList(),
     val accentTone: Long = 0xFFECEBE6
 )
@@ -169,18 +259,19 @@ enum class NodeType(
     val hasInput: Boolean = true,
     val hasOutput: Boolean = true,
     val defaultParamLabel: String = "Amount",
-    val defaultParam: Float = 0.5f
+    val defaultParam: Float = 0.5f,
+    val paramDescription: String = "Normalized node strength (0..1)"
 ) {
-    MEDIA_INPUT("Source", "IO", hasInput = false, hasOutput = true, "Mix", 1f),
-    COLOR_GRADE("Color Grade", "Color", true, true, "Contrast", 0.55f),
-    FILM_GRAIN("35mm Grain", "Texture", true, true, "Density", 0.42f),
-    HALFTONE("Halftone", "Texture", true, true, "Scale", 0.35f),
-    GLOW("Bloom Glow", "Light", true, true, "Spread", 0.48f),
-    VIGNETTE("Vignette", "Light", true, true, "Falloff", 0.5f),
-    CHROMATIC("Chromatic", "Lens", true, true, "Shift", 0.28f),
-    TRANSFORM("Transform", "Geo", true, true, "Scale", 0.5f),
-    BLUR("Lens Blur", "Lens", true, true, "Radius", 0.2f),
-    OUTPUT("Master Out", "IO", hasInput = true, hasOutput = false, "Master", 1f)
+    MEDIA_INPUT("Source", "IO", hasInput = false, hasOutput = true, "Mix", 1f, "Input pass-through mix (0..1)"),
+    COLOR_GRADE("Color Grade", "Color", true, true, "Contrast", 0.55f, "Contrast boost centered at 0.5 (range 0..1 maps -0.45..+0.45)"),
+    FILM_GRAIN("35mm Grain", "Texture", true, true, "Density", 0.42f, "Analog monochrome grain opacity (0..1)"),
+    HALFTONE("Halftone", "Texture", true, true, "Scale", 0.35f, "Dot grid density & radius (0..1)"),
+    GLOW("Bloom Glow", "Light", true, true, "Spread", 0.48f, "Multi-pass additive bloom intensity & spread (0..1); stacks when multiple GLOW nodes are active"),
+    VIGNETTE("Vignette", "Light", true, true, "Falloff", 0.5f, "Edge darkening intensity (0..1)"),
+    CHROMATIC("Chromatic", "Lens", true, true, "Shift", 0.28f, "RGB horizontal separation amount (0..1)"),
+    TRANSFORM("Transform", "Geo", true, true, "Scale", 0.5f, "Global canvas scale centered at 0.5 (0..1 maps 0.7x..1.3x)"),
+    BLUR("Lens Blur", "Lens", true, true, "Radius", 0.2f, "Optical blur radius strength (0..1)"),
+    OUTPUT("Master Out", "IO", hasInput = true, hasOutput = false, "Master", 1f, "Final master output opacity (0..1)")
 }
 
 @Immutable
@@ -217,13 +308,53 @@ enum class ExportResolution(val label: String, val badge: String, val shortSideP
     SD_480("Standard", "480p", 480, 3)
 }
 
+enum class ExportQualityMode(val label: String) {
+    VBR("VBR"),
+    CBR("CBR"),
+    CQ("CQ")
+}
+
 @Immutable
 data class ExportConfig(
     val resolution: ExportResolution = ExportResolution.FHD_1080,
     val fps: Int = 60,
     val bitrateMbps: Int = 12,
+    val crf: Int? = null, // Optional quality hint (0=highest..51=lowest) mapped to bitrate/CQ
+    val qualityMode: ExportQualityMode = ExportQualityMode.VBR,
     val loopCount: Int = 1,
     val includeGrainOverlay: Boolean = true
+)
+
+enum class ExportJobStatus(val wireName: String) {
+    QUEUED("queued"),
+    RENDERING("rendering"),
+    FINALIZING("finalizing"),
+    DONE("done"),
+    FAILED("failed"),
+    CANCELLED("cancelled")
+}
+
+@Immutable
+data class ExportJobRecord(
+    val jobId: String,
+    val projectId: String,
+    val projectTitle: String,
+    val status: ExportJobStatus,
+    val progress: Float = 0f,
+    val framesRendered: Int = 0,
+    val totalFrames: Int = 0,
+    val width: Int = 0,
+    val height: Int = 0,
+    val fps: Int = 60,
+    val bitrateMbps: Int = 12,
+    val outputPath: String? = null,
+    val mediaStoreUri: String? = null,
+    val displayName: String? = null,
+    val sizeBytes: Long = 0L,
+    val errorMessage: String? = null,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val updatedAtMs: Long = System.currentTimeMillis(),
+    val completedAtMs: Long? = null
 )
 
 @Immutable
@@ -234,6 +365,8 @@ data class VideoProject(
     val fps: Int = 60,
     val durationMs: Long = 6000L,
     val updatedAtMs: Long = System.currentTimeMillis(),
+    val version: Long = 1L,
+    val locked: Boolean = false,
     val thumbnailResName: String = "img_clip_kinetic",
     val backgroundGradient: GradientConfig = GradientConfig(
         mode = GradientMode.SOLID,
@@ -242,7 +375,9 @@ data class VideoProject(
             GradientStop(1f, 0xFF000000)
         )
     ),
+    val backgroundColorKeyframes: List<ColorKeyframe> = emptyList(),
     val colorGrade: ColorGrade = ColorGrade(),
+    val gradeKeyframes: List<GradeKeyframe> = emptyList(),
     val layers: List<EditorLayer> = emptyList(),
     val effects: List<AppliedEffect> = emptyList(),
     val nodes: List<EffectNode> = emptyList(),
@@ -281,6 +416,7 @@ data class McpServerState(
     val bearerToken: String = "gc_local_8f3d2a9c",
     val activeConnections: Int = 0,
     val totalRequests: Int = 0,
+    val boundAddresses: List<String> = emptyList(),
     val logs: List<McpLogEntry> = emptyList(),
     val lastError: String? = null
 )
@@ -303,6 +439,7 @@ enum class EditorWorkspaceTab(val label: String) {
     NODES("Nodes"),
     GRADE("Color"),
     SHAPES("Add"),
+    CAPTIONS("Caps"),
     MCP("MCP")
 }
 
@@ -315,7 +452,8 @@ sealed interface ExportState {
         val sizeBytes: Long,
         val width: Int = 0,
         val height: Int = 0,
-        val fps: Int = 0
+        val fps: Int = 0,
+        val outputPath: String? = null
     ) : ExportState
     data class Failed(val message: String) : ExportState
 }

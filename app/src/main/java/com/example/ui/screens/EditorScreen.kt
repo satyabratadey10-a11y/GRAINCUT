@@ -9,7 +9,9 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -71,6 +73,10 @@ fun EditorScreen(
 ) {
     val haptic = LocalHapticFeedback.current
     var showExportSheet by remember { mutableStateOf(false) }
+    val captionSettings by vm.captionSettings.collectAsState()
+    val captionBusy by vm.captionBusy.collectAsState()
+    val captionStatus by vm.captionStatus.collectAsState()
+    val waveformCache by vm.waveformCache.collectAsState()
 
     val selectedLayer = remember(project.layers, selectedLayerId) {
         project.layers.find { it.id == selectedLayerId }
@@ -294,6 +300,7 @@ fun EditorScreen(
                         onToggleVisibility = vm::toggleLayerVisibility,
                         onToggleLock = vm::toggleLayerLock,
                         onOpenSpeedGraph = { vm.setActiveTab(EditorWorkspaceTab.GRAPH) },
+                        waveforms = waveformCache,
                         onImportClick = {
                             visualPickerLauncher.launch(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
@@ -354,6 +361,41 @@ fun EditorScreen(
                         onUpdateShape = vm::updateSelectedLayerShape,
                         onUpdateLayer = { id, block -> vm.updateLayer(id, recordHistory = false, block) }
                     )
+                    EditorWorkspaceTab.CAPTIONS -> CaptionsPanel(
+                        project = project,
+                        selectedLayerId = selectedLayerId,
+                        captionSettings = captionSettings,
+                        isGenerating = captionBusy,
+                        statusMessage = captionStatus,
+                        onUpdateSettings = vm::updateCaptionSettings,
+                        onGenerateWhisper = vm::generateCaptionsFromWhisper,
+                        onImportSrtText = vm::importCaptionsFromSrt,
+                        onAlignTranscript = vm::alignTranscriptAsCaptions,
+                        onAddDictatedCaption = vm::addDictatedCaption,
+                        onStyleAllCaptions = vm::styleAllCaptions,
+                        onClearCaptions = vm::clearAllCaptions,
+                        onSelectCaptionLayer = { layer ->
+                            vm.selectLayer(layer.id)
+                            vm.seekTo(layer.startMs)
+                        },
+                        onEditCaptionText = { id, text ->
+                            vm.updateLayer(id, recordHistory = false) {
+                                it.copy(textContent = text, name = "CC: ${text.take(18)}")
+                            }
+                        },
+                        onDeleteCaptionLayer = { id ->
+                            vm.selectLayer(id)
+                            vm.deleteSelectedLayer()
+                        },
+                        onJumpToFx = { id ->
+                            vm.selectLayer(id)
+                            vm.setActiveTab(EditorWorkspaceTab.FX)
+                        },
+                        onJumpToTimeline = { id ->
+                            vm.selectLayer(id)
+                            vm.setActiveTab(EditorWorkspaceTab.TIMELINE)
+                        }
+                    )
                     EditorWorkspaceTab.MCP -> McpControlPanel(
                         mcpState = mcpState,
                         onToggleServer = vm::toggleMcpServer,
@@ -377,6 +419,7 @@ fun EditorScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .windowInsetsPadding(WindowInsets.navigationBars)
+                        .horizontalScroll(rememberScrollState())
                         .padding(horizontal = 4.dp, vertical = 5.dp),
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -392,7 +435,7 @@ fun EditorScreen(
                             shape = RoundedCornerShape(10.dp),
                             color = if (selected) AlabasterInk else Color.Transparent,
                             modifier = Modifier
-                                .weight(1f)
+                                .widthIn(min = 52.dp)
                                 .heightIn(min = 48.dp)
                                 .testTag("tab_${tab.name.lowercase()}")
                         ) {
@@ -459,5 +502,6 @@ private fun tabIcon(tab: EditorWorkspaceTab): ImageVector = when (tab) {
     EditorWorkspaceTab.NODES -> Icons.Rounded.AccountTree
     EditorWorkspaceTab.GRADE -> Icons.Rounded.Tune
     EditorWorkspaceTab.SHAPES -> Icons.Rounded.AddBox
+    EditorWorkspaceTab.CAPTIONS -> Icons.Rounded.ClosedCaption
     EditorWorkspaceTab.MCP -> Icons.Rounded.Hub
 }
