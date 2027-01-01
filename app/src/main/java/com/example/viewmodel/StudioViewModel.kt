@@ -16,7 +16,9 @@ import com.example.engine.LocalMcpServer
 import com.example.engine.McpFrameRenderer
 import com.example.engine.McpSchemas
 import com.example.engine.MediaImportHelper
+import com.example.engine.PreviewAudioEngine
 import com.example.engine.VideoExportEngine
+import com.example.engine.VideoPreviewDecoder
 import com.example.engine.WaveformExtractor
 import com.example.engine.WhisperCaptionEngine
 import com.example.model.*
@@ -127,8 +129,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     val canRedo: StateFlow<Boolean> = _canRedo.asStateFlow()
 
     private var playbackJob: Job? = null
+    private var videoDecodeJob: Job? = null
     private var saveJob: Job? = null
     private var cursorHideJob: Job? = null
+    private var lastVideoDecodeTimeMs: Long = -1L
+    private var lastAudioSyncWallMs: Long = 0L
+
+    private val previewAudio = PreviewAudioEngine(application)
 
     // Background scope independent of UI Activity pause/backgrounding so MCP & exports survive screen-off
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -196,6 +203,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun openProject(project: VideoProject) {
         stopPlayback()
+        previewAudio.releaseAll()
+        VideoPreviewDecoder.releaseAll()
+        _bitmapCache.value = emptyMap()
         undoStack.clear()
         redoStack.clear()
         updateHistoryFlags()
@@ -208,10 +218,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _activeTab.value = EditorWorkspaceTab.TIMELINE
         _screen.value = AppScreen.Editor
         warmBitmapsFor(project)
+        scheduleVideoFrameRefresh(0L, exact = true)
     }
 
     fun closeEditor() {
         stopPlayback()
+        previewAudio.releaseAll()
+        VideoPreviewDecoder.releaseAll()
         _activeProject.value?.let { proj ->
             viewModelScope.launch { repo.save(proj) }
         }
@@ -366,6 +379,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (proj != null && safeMs > proj.durationMs) {
             mutateProject(recordHistory = false) { p -> p.copy(durationMs = safeMs) }
         }
+        if (proj != null) {
+            previewAudio.seek(proj, safeMs)
+            scheduleVideoFrameRefresh(safeMs, exact = true)
+        }
     }
 
     fun toggleLoop() {
@@ -382,6 +399,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             _playheadMs.value = 0L
         }
         _isPlaying.value = true
+        lastAudioSyncWallMs = System.currentTimeMillis()
+        lastVideoDecodeTimeMs = -1L
+        previewAudio.start(project, _playheadMs.value)
         playbackJob?.cancel()
         playbackJob = viewModelScope.launch {
             var lastNs = System.nanoTime()
@@ -390,17 +410,30 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 val nowNs = System.nanoTime()
                 val dtMs = ((nowNs - lastNs) / 1_000_000L).coerceIn(1L, 64L)
                 lastNs = nowNs
-                val dur = _activeProject.value?.durationMs ?: 5000L
+                val activeProj = _activeProject.value ?: continue
+                val dur = activeProj.durationMs
                 val next = _playheadMs.value + dtMs
+                var looped = false
                 if (next >= dur) {
                     if (_isLooping.value) {
                         _playheadMs.value = 0L
+                        looped = true
                     } else {
                         _playheadMs.value = dur
                         _isPlaying.value = false
+                        previewAudio.pause()
                     }
                 } else {
                     _playheadMs.value = next
+                }
+
+                if (_isPlaying.value) {
+                    val nowWall = System.currentTimeMillis()
+                    if (looped || nowWall - lastAudioSyncWallMs >= 160L) {
+                        lastAudioSyncWallMs = nowWall
+                        previewAudio.sync(activeProj, _playheadMs.value, isPlaying = true, forceSeek = looped)
+                    }
+                    scheduleVideoFrameRefresh(_playheadMs.value, exact = false)
                 }
             }
         }
@@ -408,8 +441,56 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun stopPlayback() {
         _isPlaying.value = false
+        previewAudio.pause()
         playbackJob?.cancel()
         playbackJob = null
+        videoDecodeJob?.cancel()
+        videoDecodeJob = null
+        if (_activeProject.value != null) {
+            scheduleVideoFrameRefresh(_playheadMs.value, exact = true)
+        }
+    }
+
+    private fun scheduleVideoFrameRefresh(timeMs: Long, exact: Boolean) {
+        val project = _activeProject.value ?: return
+        val activeVideos = project.layers.filter {
+            it.type == LayerType.VIDEO &&
+                !it.mediaUri.isNullOrBlank() &&
+                KeyframeEngine.isLayerActiveAt(it, timeMs)
+        }
+        if (activeVideos.isEmpty()) return
+
+        if (exact) {
+            videoDecodeJob?.cancel()
+        } else {
+            // Skip overlapping playback decodes so preview stays smooth at 60fps
+            if (videoDecodeJob?.isActive == true) return
+            if (lastVideoDecodeTimeMs >= 0L && kotlin.math.abs(timeMs - lastVideoDecodeTimeMs) < 34L) return
+        }
+        lastVideoDecodeTimeMs = timeMs
+
+        val appCtx = getApplication<Application>()
+        videoDecodeJob = viewModelScope.launch(Dispatchers.IO) {
+            val updates = mutableMapOf<String, Bitmap>()
+            for (layer in activeVideos) {
+                val uri = layer.mediaUri ?: continue
+                val localMs = (timeMs - layer.startMs).coerceIn(0L, layer.durationMs)
+                val bmp = VideoPreviewDecoder.decodeFrameAtMs(
+                    context = appCtx,
+                    uriString = uri,
+                    timeMs = localMs,
+                    maxDim = 860,
+                    exact = exact
+                )
+                if (bmp != null) {
+                    updates[layer.id] = bmp
+                }
+            }
+            if (updates.isNotEmpty()) {
+                // Swap references immutably without manually recycling frames Compose may still draw.
+                _bitmapCache.update { cur -> cur + updates }
+            }
+        }
     }
 
     // ---- Layer CRUD & Live Gesture Transform ----
@@ -488,6 +569,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
             _selectedLayerId.value = layer.id
             warmBitmapsFor(layer)
+            if (layer.type == LayerType.VIDEO) {
+                scheduleVideoFrameRefresh(startMs, exact = true)
+            }
+            if (_isPlaying.value) {
+                _activeProject.value?.let { previewAudio.sync(it, _playheadMs.value, isPlaying = true, forceSeek = false) }
+            }
             showToast("Imported ${info.layerType.label}: ${info.displayName}")
         }
     }
@@ -505,6 +592,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (existing != null && !existing.isRecycled) return
         viewModelScope.launch(Dispatchers.IO) {
             val bmp = when {
+                layer.type == LayerType.VIDEO && layer.mediaUri != null -> {
+                    val localMs = (_playheadMs.value - layer.startMs).coerceIn(0L, layer.durationMs)
+                    VideoPreviewDecoder.decodeFrameAtMs(getApplication(), layer.mediaUri, localMs, maxDim = 860, exact = true)
+                }
                 layer.mediaUri != null -> MediaImportHelper.loadBitmapForUri(getApplication(), layer.mediaUri)
                 layer.drawableResName != null -> MediaImportHelper.loadBitmapForDrawable(getApplication(), layer.drawableResName)
                 else -> null
@@ -2437,6 +2528,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         super.onCleared()
         stopPlayback()
+        previewAudio.releaseAll()
+        VideoPreviewDecoder.releaseAll()
         // Keep MCP server & running background exports alive only when actively needed
         if (!ExportJobManager.hasActiveJob(getApplication())) {
             mcpServer.stop()

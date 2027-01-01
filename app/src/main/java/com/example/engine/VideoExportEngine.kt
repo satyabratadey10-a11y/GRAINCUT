@@ -262,7 +262,7 @@ object VideoExportEngine {
             if (layer.type == LayerType.VIDEO && layer.mediaUri != null) {
                 val retriever = runCatching {
                     MediaMetadataRetriever().apply {
-                        setDataSource(context, Uri.parse(layer.mediaUri))
+                        MediaImportHelper.setDataSourceCompat(this, context, Uri.parse(layer.mediaUri))
                     }
                 }.getOrNull()
                 if (retriever != null) {
@@ -493,11 +493,12 @@ object VideoExportEngine {
 
     private fun extractVideoFrame(retriever: MediaMetadataRetriever, timeMs: Long): Bitmap? {
         val timeUs = timeMs.coerceAtLeast(0L) * 1000L
-        return runCatching {
+        val raw = runCatching {
             retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
         }.getOrNull() ?: runCatching {
             retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
         }.getOrNull()
+        return MediaImportHelper.ensureSoftwareArgbBitmap(raw)
     }
 
     private fun saveMp4ToMediaStore(

@@ -780,6 +780,13 @@ object FrameRenderer {
                         xfermode = xfer
                     }
                     canvas.drawBitmap(bitmap, null, RectF(-drawW * 0.5f, -drawH * 0.5f, drawW * 0.5f, drawH * 0.5f), paint)
+                } else if (layer.type == LayerType.VIDEO) {
+                    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        alpha = alphaInt
+                        color = Color.rgb(20, 20, 24)
+                        xfermode = xfer
+                    }
+                    canvas.drawRect(-canvasW * 0.5f, -canvasH * 0.5f, canvasW * 0.5f, canvasH * 0.5f, paint)
                 } else {
                     val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                         alpha = alphaInt

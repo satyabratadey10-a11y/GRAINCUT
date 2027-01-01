@@ -39,9 +39,8 @@ object McpFrameRenderer {
                         val frame = runCatching {
                             val r = MediaMetadataRetriever()
                             try {
-                                r.setDataSource(context, Uri.parse(layer.mediaUri))
-                                r.getFrameAtTime(localMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
-                                    ?: r.getFrameAtTime(localMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                                MediaImportHelper.setDataSourceCompat(r, context, Uri.parse(layer.mediaUri))
+                                MediaImportHelper.extractScaledVideoFrame(r, localMs, maxImageDim, exact = true)
                             } finally {
                                 runCatching { r.release() }
                             }
